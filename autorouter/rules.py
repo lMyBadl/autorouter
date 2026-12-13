@@ -1,0 +1,358 @@
+"""Design-rule resolution: effective netclass, clearances, widths, via sizes.
+
+Clearance between two items on a layer (KiCad's order, pinned by the DRC
+probe in tests/test_drc_probe.py to 1 um):
+1. the last matching custom rule (.kicad_dru) with a ``clearance`` constraint,
+   condition tried with (A, B) and (B, A); this wins even when it is below the
+   board minimum clearance;
+2. otherwise the larger of the two items' own clearances, where an item's own
+   clearance is its local override (pad, else footprint; a zone's own
+   clearance) or its netclass value, never below the board minimum.
+Hole and edge clearances still keep the board minimum as a floor under custom
+rules; that is conservative and not yet probed.
+
+Every query that can meet a layer-scoped custom rule must say which layer it is
+about. Queries about an item that spans layers with no single layer (via size,
+hole-to-hole) are evaluated on every layer the item is on, and the strictest
+result is kept.
+"""
+
+from __future__ import annotations
+
+from typing import Iterable, Optional
+
+from .geometry import Capsule, RPoly, arc_points
+from .geometry_exact import point_in_polygon, segments_intersect, seg_seg_dist_ge, shapes_overlap
+from .io.kicad_dru import (Constraint, DruResult, ItemView, LayerRequired, PositionDependent,
+                           wild_eq)
+from .io.kicad_pro import NetClass, Project, effective_netclass
+from .model import Board, CopperGraphic, Pad, Track, Via, Zone
+
+
+def match_dp_suffix(name: str) -> Optional[tuple[int, str, str]]:
+    """Port of KiCad's MatchDpSuffix.
+
+    Scans from the end, skipping digits and underscores, for a final P/N/+/-.
+    Returns (sign, base_name, complement_name) or None. sign is +1 for P/+.
+    """
+    rv = 0
+    count = 0
+    comp = ""
+    for ch in reversed(name):
+        count += 1
+        if ch.isdigit() and ch.isascii() or ch == "_":
+            continue
+        if ch == "+":
+            comp, rv = "-", 1
+        elif ch == "-":
+            comp, rv = "+", -1
+        elif ch == "N":
+            comp, rv = "P", -1
+        elif ch == "P":
+            comp, rv = "N", 1
+        break
+    if rv == 0:
+        return None
+    base = name[:len(name) - count]
+    return rv, base, base + comp + name[len(name) - count + 1:]
+
+
+class Rules:
+    def __init__(self, board: Board, project: Project, dru: Optional[DruResult] = None):
+        self.board = board
+        self.proj = project
+        self.dru = dru or DruResult()
+        self.br = project.rules
+        self.messages: list[tuple[str, str]] = []      # runtime (level, text), each once
+        self._nc: dict[Optional[str], NetClass] = {}
+        nets = set(board.nets)
+        self.diff_pairs: dict[str, str] = {}
+        for n in board.nets:
+            m = match_dp_suffix(n)
+            if m and m[2] in nets and m[1]:
+                self.diff_pairs[n] = m[2]
+        self._rules_by_kind: dict[str, list] = {}
+        for r in sorted(self.dru.rules, key=lambda r: r.index):
+            for c in r.constraints:
+                self._rules_by_kind.setdefault(c.kind, []).append((r, c))
+
+    def _note(self, level: str, text: str):
+        if (level, text) not in self.messages:
+            self.messages.append((level, text))
+
+    # ------------------------------------------------------------ netclasses
+
+    def netclass(self, net: Optional[str]) -> NetClass:
+        nc = self._nc.get(net)
+        if nc is None:
+            nc = self._nc[net] = effective_netclass(self.proj, net)
+        return nc
+
+    def item_layers(self, item) -> list[str]:
+        """Every copper layer the item is on (KiCad's IsOnLayer)."""
+        if isinstance(item, Pad):
+            return list(item.span_layers)
+        if isinstance(item, Via):
+            return self.board.span(*item.layers)
+        if isinstance(item, (Track, CopperGraphic)):
+            return [item.layer]
+        if isinstance(item, Zone):
+            return list(item.layers)
+        if isinstance(item, ItemView):
+            return list(item.layers)
+        raise TypeError(f"no layers for {type(item).__name__}")
+
+    def view(self, item, layer: Optional[str] = None) -> ItemView:
+        if isinstance(item, ItemView):
+            return item
+        v = self._view(item, layer)
+        v.area_test = lambda pat, mode, L, item=item: self.in_area(item, pat, mode, L)
+        return v
+
+    # ------------------------------------------------------------ areas
+
+    def copper_shape(self, item, layer: str):
+        """The item's copper on a layer, as KiCad's GetEffectiveShape gives it
+        (a pad or via not flashed there is its hole), or None if it has none."""
+        if isinstance(item, Pad):
+            if layer in item.layers:
+                return item.shapes.get(layer)
+            h = item.hole_shape()
+            return (h,) if h is not None and layer in item.span_layers else None
+        if isinstance(item, Via):
+            if layer not in self.board.span(*item.layers):
+                return None
+            flashed = item.flashed is None or layer in item.flashed
+            d = item.size_on(layer) if flashed else item.drill
+            return (Capsule(item.pos, item.pos, d // 2),)
+        if isinstance(item, Track):
+            if layer != item.layer:
+                return None
+            pts = [item.start, item.end] if item.mid is None else \
+                arc_points(item.start, item.mid, item.end, 1000)
+            return tuple(Capsule(a, b, item.width // 2) for a, b in zip(pts, pts[1:]))
+        if isinstance(item, CopperGraphic):
+            return item.shape if layer == item.layer else None
+        if isinstance(item, Zone):
+            return tuple(RPoly(tuple(o)) for o in item.outlines) if layer in item.layers else None
+        return None
+
+    def in_area(self, item, pattern: str, mode: str, layer: Optional[str]) -> bool:
+        """KiCad's intersectsArea / enclosedByArea for an item with a position.
+
+        Intersects: the item's copper on the layer overlaps the area outline.
+        (KiCad first shrinks the outline by its DRC epsilon, 0.5 um, so an item
+        reaching less than 0.5 um into the area may be judged differently.)
+        Enclosed: none of the item's copper on the layer is outside the outline.
+        With no layer, any layer both are on counts.
+        """
+        areas = [z for z in self.board.zones if z is not item and
+                 (wild_eq(pattern, z.name, ignore_case=False) or z.uuid == pattern)]
+        own = self.item_layers(item)
+        for z in areas:
+            for ln in ([layer] if layer is not None else own):
+                if ln not in z.layers or ln not in own:
+                    continue
+                sh = self.copper_shape(item, ln)
+                if not sh:
+                    continue
+                for outline in z.outlines:
+                    poly = RPoly(tuple(outline))
+                    if mode == "intersects" and shapes_overlap(sh, (poly,)):
+                        return True
+                    if mode == "enclosed" and all(_enclosed(p, outline) for p in sh):
+                        return True
+        return False
+
+    def _view(self, item, layer: Optional[str] = None) -> ItemView:
+        net = getattr(item, "net", None)
+        nc = self.netclass(net)
+        members = nc.members or (nc.name,)
+        layers = tuple(self.item_layers(item))
+        dp = net in self.diff_pairs
+        if isinstance(item, Pad):
+            return ItemView("Pad", net, nc.name, members, layer, item.footprint,
+                            plated=item.kind != "np_thru_hole", diff_pair=dp, layers=layers)
+        if isinstance(item, Via):
+            return ItemView("Via", net, nc.name, members, layer, None, True, dp, item.via_type,
+                            layers=layers)
+        if isinstance(item, Track):
+            return ItemView("Track" if item.mid is None else "Arc", net, nc.name, members,
+                            item.layer, None, True, dp, layers=layers)
+        if isinstance(item, Zone):
+            return ItemView("Zone", net, nc.name, members, layer, item.footprint, True, dp,
+                            layers=layers)
+        if isinstance(item, CopperGraphic):
+            kind = "Text" if item.kind in ("text", "textbox") else "Graphic"
+            return ItemView(kind, net, nc.name, members, item.layer, item.footprint, True, dp,
+                            layers=layers)
+        raise TypeError(f"no rule view for {type(item).__name__}")
+
+    def track_view(self, net: Optional[str], layer: str) -> ItemView:
+        nc = self.netclass(net)
+        return ItemView("Track", net, nc.name, nc.members or (nc.name,), layer, None, True,
+                        net in self.diff_pairs, layers=(layer,))
+
+    def via_view(self, net: Optional[str], layer: Optional[str]) -> ItemView:
+        nc = self.netclass(net)
+        return ItemView("Via", net, nc.name, nc.members or (nc.name,), layer, None, True,
+                        net in self.diff_pairs, layers=tuple(self.board.copper_names))
+
+    # ------------------------------------------------------------ custom rules
+
+    def custom(self, kind: str, A: ItemView, B: Optional[ItemView] = None,
+               layer: Optional[str] = None) -> Optional[Constraint]:
+        """Last matching custom-rule constraint of this kind, or None.
+
+        Raises LayerRequired if a layer-scoped rule of this kind exists and no
+        layer was given.
+        """
+        found = None
+        for rule, con in self._rules_by_kind.get(kind, ()):
+            if not rule.applies_to_layer(layer):
+                continue
+            if rule.condition is None:
+                found = con
+                continue
+            try:
+                ok = rule.condition(A, B, layer) or (B is not None and rule.condition(B, A, layer))
+            except PositionDependent as e:
+                self._note("warning", f"rule {rule.name!r} depends on where an item is ({e}); "
+                                      "queries without a position treat it as not matching")
+                ok = False
+            except Exception as e:     # noqa: BLE001 - reported, never silent
+                self._note("warning", f"rule {rule.name!r}: condition could not be evaluated "
+                                      f"({type(e).__name__}: {e}); treated as not matching")
+                ok = False
+            if ok:
+                found = con
+        return found
+
+    def _strictest_min(self, kind: str, A: ItemView, B: Optional[ItemView],
+                       layers: Iterable[str]) -> int:
+        """Largest ``min`` over the given layers (0 when nothing matches)."""
+        best = 0
+        for ln in layers:
+            c = self.custom(kind, A, B, ln)
+            if c is not None and c.min is not None:
+                best = max(best, c.min)
+        return best
+
+    # ------------------------------------------------------------ clearances
+
+    def own_clearance(self, item, layer: Optional[str] = None) -> int:
+        """Item's own clearance, as pcbnew's GetOwnClearance reports it:
+        local override (pad, else footprint), else netclass; never below the
+        board minimum (verified against pcbnew on the demo boards)."""
+        if isinstance(item, Pad) and item.local_clearance is not None:
+            val = item.local_clearance
+        elif isinstance(item, Zone) and not item.is_rule_area:
+            val = max(item.clearance, self.netclass(item.net).clearance)
+        else:
+            val = self.netclass(getattr(item, "net", None)).clearance
+        return max(val, self.br.min_clearance)
+
+    def _query_layer(self, a, b, layer: Optional[str]) -> str:
+        if layer is not None:
+            return layer
+        la, lb = self.item_layers(a), self.item_layers(b)
+        if isinstance(a, (Track, CopperGraphic)) and isinstance(b, (Track, CopperGraphic)) \
+                and la == lb:
+            return la[0]
+        raise LayerRequired("clearance involving pads, vias, zones or tracks on different "
+                            "layers needs an explicit layer")
+
+    def clearance(self, a, b, layer: Optional[str] = None) -> int:
+        layer = self._query_layer(a, b, layer)
+        A, B = self.view(a, layer), self.view(b, layer)
+        c = self.custom("clearance", A, B, layer)
+        if c is not None and c.min is not None:
+            return c.min                  # KiCad lets a custom rule go below the board minimum
+        return max(self.own_clearance(a, layer), self.own_clearance(b, layer))
+
+    def hole_clearance(self, copper, hole_owner, layer: str) -> int:
+        c = self.custom("hole_clearance", self.view(copper, layer), self.view(hole_owner, layer), layer)
+        val = c.min if c is not None and c.min is not None else 0
+        return max(val, self.br.min_hole_clearance)
+
+    def hole_to_hole(self, a, b) -> int:
+        layers = sorted(set(self.item_layers(a)) & set(self.item_layers(b))) or self.item_layers(a)
+        val = self._strictest_min("hole_to_hole", self.view(a), self.view(b), layers)
+        return max(val, self.br.min_hole_to_hole)
+
+    def edge_clearance(self, item, layer: Optional[str] = None) -> int:
+        layers = [layer] if layer is not None else self.item_layers(item)
+        val = self._strictest_min("edge_clearance", self.view(item, layer), None, layers)
+        return max(val, self.br.min_copper_edge_clearance)
+
+    def min_clearance_any(self) -> int:
+        """Smallest clearance any pair of items could legally have on this board:
+        own clearances are floored by the board minimum, custom rules are not."""
+        own = [nc.clearance for nc in self.proj.classes.values() if nc.clearance is not None]
+        own += [p.local_clearance for p in self.board.pads if p.local_clearance is not None]
+        rules = [c.min for r, c in self._rules_by_kind.get("clearance", ()) if c.min is not None]
+        return min([max(min(own, default=0), self.br.min_clearance), *rules])
+
+    # ------------------------------------------------------------ sizes
+
+    def track_width(self, net: Optional[str], layer: str) -> int:
+        nc = self.netclass(net)
+        w = nc.track_width
+        c = self.custom("track_width", self.track_view(net, layer), None, layer)
+        if c is not None:
+            if c.opt is not None:
+                w = c.opt
+            if c.min is not None:
+                w = max(w, c.min)
+            if c.max is not None:
+                w = min(w, c.max)
+        return max(w, self.br.min_track_width)
+
+    def neckdown_floor(self, net: Optional[str], layer: str, config_floor: int = 0) -> int:
+        """Narrowest legal width near fine-pitch pads: board minimum, DRU min, config floor."""
+        c = self.custom("track_width", self.track_view(net, layer), None, layer)
+        dru_min = c.min if c is not None and c.min is not None else 0
+        return max(self.br.min_track_width, dru_min, config_floor)
+
+    def min_legal_width(self, net: Optional[str]) -> int:
+        """Narrowest width DRC accepts for this net on any copper layer."""
+        return min(self.neckdown_floor(net, ln) for ln in self.board.copper_names)
+
+    def via_size(self, net: Optional[str]) -> tuple[int, int]:
+        """Through-via diameter and drill: netclass, raised by custom rules on
+        any layer the via crosses, and by the board minimums."""
+        nc = self.netclass(net)
+        dia, drill = nc.via_diameter, nc.via_drill
+        for ln in self.board.copper_names:
+            A = self.via_view(net, ln)
+            c = self.custom("via_diameter", A, None, ln)
+            if c is not None:
+                dia = max(dia, c.opt if c.opt is not None else 0, c.min or 0)
+            h = self.custom("hole_size", A, None, ln)
+            if h is not None:
+                drill = max(drill, h.opt if h.opt is not None else 0, h.min or 0)
+        dia = max(dia, self.br.min_via_diameter)
+        drill = max(drill, self.br.min_through_hole)
+        if self.br.min_via_annular_width:
+            dia = max(dia, drill + 2 * self.br.min_via_annular_width)
+        return dia, drill
+
+
+def _enclosed(prim, outline) -> bool:
+    """A primitive lies inside a simple polygon (touching the edge allowed)."""
+    core = [prim.a, prim.b] if isinstance(prim, Capsule) else list(prim.pts)
+    if any(point_in_polygon(q, outline) < 0 for q in core):
+        return False
+    n = len(outline)
+    edges = [(outline[i], outline[(i + 1) % n]) for i in range(n)]
+    m = len(core)
+    core_edges = [(core[0], core[1])] if isinstance(prim, Capsule) else \
+        [(core[i], core[(i + 1) % m]) for i in range(m)]
+    for a, b in core_edges:
+        for c, d in edges:
+            if prim.r > 0 and not seg_seg_dist_ge(a, b, c, d, prim.r):
+                return False
+            if prim.r == 0 and segments_intersect(a, b, c, d) and not (
+                    point_in_polygon(a, outline) == 0 or point_in_polygon(b, outline) == 0):
+                return False
+    return True

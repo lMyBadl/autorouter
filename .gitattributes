@@ -1,0 +1,5 @@
+# Keep KiCad files byte-exact (tests compare text and round-trips).
+*.kicad_pcb -text
+*.kicad_pro -text
+*.kicad_prl -text
+*.kicad_dru -text

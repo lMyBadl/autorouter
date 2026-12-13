@@ -1,0 +1,63 @@
+{
+  "board": {
+    "design_settings": {
+      "rules": {
+        "min_clearance": 0.15,
+        "min_track_width": 0.1,
+        "min_copper_edge_clearance": 0.3,
+        "max_error": 0.005
+      }
+    }
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default",
+        "priority": 2147483647,
+        "clearance": 0.2,
+        "track_width": 0.25,
+        "via_diameter": 0.8,
+        "via_drill": 0.4,
+        "diff_pair_width": 0.2,
+        "diff_pair_gap": 0.25
+      },
+      {
+        "name": "HV",
+        "priority": 0,
+        "clearance": 0.6,
+        "track_width": 0.4
+      },
+      {
+        "name": "Fine",
+        "priority": 1,
+        "clearance": 0.12,
+        "track_width": 0.15
+      },
+      {
+        "name": "USB",
+        "priority": 2,
+        "clearance": 0.18
+      }
+    ],
+    "netclass_patterns": [
+      {
+        "netclass": "HV",
+        "pattern": "HV*"
+      },
+      {
+        "netclass": "USB",
+        "pattern": "/?USB_D[+-]"
+      }
+    ],
+    "netclass_assignments": {
+      "MULTI": [
+        "Fine",
+        "HV"
+      ]
+    }
+  },
+  "meta": {
+    "filename": "synthetic.kicad_pro",
+    "version": 3
+  }
+}

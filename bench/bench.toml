@@ -1,0 +1,38 @@
+# Bench configuration.
+#
+# Pass criterion per routed board (vs the stripped board's DRC baseline):
+#   - new DRC errors (any type): exactly 0
+#   - new DRC warnings: 0, except types listed in warning_allowlist (each
+#     allowlisted type is still counted in the report)
+#   - unconnected items are reported as the completion rate
+
+[bench]
+warning_allowlist = []
+boards = ["ecc83_pp", "pic_programmer", "multichannel_mixer_unrouted", "stickhub", "video", "coldfire"]
+parallel_drc = 3
+
+# Source boards come from the KiCad demos; `bench.py prepare` copies them here
+# and runs `kicad-cli pcb upgrade` on the copies.
+[boards.ecc83_pp]
+pcb = "ecc83/ecc83-pp.kicad_pcb"
+pro = "ecc83/ecc83-pp.kicad_pro"
+
+[boards.pic_programmer]
+pcb = "pic_programmer/pic_programmer.kicad_pcb"
+pro = "pic_programmer/pic_programmer.kicad_pro"
+
+[boards.multichannel_mixer_unrouted]
+pcb = "multichannel/multichannel_mixer-unrouted.kicad_pcb"
+pro = "multichannel/multichannel_mixer.kicad_pro"
+
+[boards.stickhub]
+pcb = "stickhub/StickHub.kicad_pcb"
+pro = "stickhub/StickHub.kicad_pro"
+
+[boards.video]
+pcb = "video/video.kicad_pcb"
+pro = "video/video.kicad_pro"
+
+[boards.coldfire]
+pcb = "kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb"
+pro = "kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pro"

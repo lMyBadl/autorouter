@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+# Prepared demo copies and bench results (bench.py prepare / run rebuild them)
+bench/boards/
+bench/out/
+# KiCad side files
+*-backups/
+fp-info-cache
+*.kicad_prl.lck
+~*.lck
