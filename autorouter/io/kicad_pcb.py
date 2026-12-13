@@ -20,12 +20,13 @@ import re
 import uuid as uuidlib
 from typing import Iterable, Optional
 
-from ..geometry import (Capsule, Pt, RPoly, arc_points_ex, circle_points_ex, mm,
-                        place, signed_dist_point_shape)
+from ..geometry import (Capsule, Pt, RPoly, arc_points_ex, circle_points_ex,
+                        dist_point_poly_boundary, dist_seg_seg, mm, place, point_in_poly,
+                        rotate, signed_dist_point_shape)
 from ..model import (Board, CopperGraphic, CopperLayer, Drill, EdgeShape, Footprint,
                      KeepoutFlags, Pad, Track, Via, Zone)
 from .sexpr import Node, Sym, fmt_mm, parse, quote
-from .text_bounds import expand_vars, text_box, unbounded_reason
+from .text_bounds import expand_vars, pen_width, text_box, unbounded_reason
 
 MIN_VERSION = 20260206
 
@@ -594,6 +595,9 @@ def _read_zone(z: Node, L: _Layers, max_error: int, fp_ref) -> Zone:
             mode = str(cp.atoms()[0])
         if cp.value("clearance") is not None:
             clearance = mm(cp.value("clearance"))
+    attr = z.get("attr")
+    td = attr.get("teardrop") if attr is not None else None
+    teardrop = str(td.value("type") or "padvia") if td is not None else ""
     fill = z.get("fill")
     tg = mm(fill.value("thermal_gap")) if fill is not None and fill.value("thermal_gap") is not None else 0
     tb = (mm(fill.value("thermal_bridge_width"))
@@ -603,7 +607,7 @@ def _read_zone(z: Node, L: _Layers, max_error: int, fp_ref) -> Zone:
                 keepout=keep, connect_pads=mode, clearance=clearance,
                 min_thickness=mm(z.value("min_thickness", 0)), thermal_gap=tg,
                 thermal_bridge_width=tb, footprint=fp_ref, uuid=z.value("uuid", ""),
-                outline_sag=outline_sag)
+                outline_sag=outline_sag, teardrop=teardrop)
 
 
 # ----------------------------------------------------------------- vias
@@ -967,15 +971,50 @@ def _text_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> Optional[R
     where = f"{text!r}" + (f" in {fp_ref}" if fp_ref else "")
     text = _expand(text, variables, warn, where)
     if e["ttf"]:
-        warn(f"copper text {where} uses an outline font; its box is an estimate")
+        cached = _render_cache_points(g, text, angle)
+        if cached is not None:
+            pen = pen_width(e["w"], e["thickness"], e["bold"])
+            margin = (max(pen / 2, e["h"] / 9) + pen) if knockout else 0.0
+            return _frame_box(cached, pos, angle, margin)
+        warn(f"copper text {where} uses an outline font and has no render cache matching "
+             "its text; its box is an estimate")
     return text_box(text, pos, angle, e["w"], e["h"], e["thickness"], e["hjust"], e["vjust"],
                     e["mirror"], e["italic"], e["bold"], knockout, e["line_spacing"], e["ttf"])
+
+
+def _render_cache_points(g: Node, text: str, angle: float) -> Optional[list]:
+    """Glyph outline points KiCad saved with outline-font text, in board
+    coordinates (nm), if the cache was made from this text (whitespace aside:
+    text boxes wrap) at this angle; else None."""
+    rc = g.get("render_cache")
+    if rc is None:
+        return None
+    a = rc.atoms()
+    if not a or " ".join(str(a[0]).split()) != " ".join(text.split()):
+        return None
+    if len(a) > 1 and abs((float(a[1]) - angle + 180.0) % 360.0 - 180.0) > 1e-6:
+        return None
+    pts = [(mm(x.atoms()[0]), mm(x.atoms()[1]))
+           for poly in rc.nodes("polygon") for pl in poly.nodes("pts") for x in pl.nodes("xy")]
+    return pts or None
+
+
+def _frame_box(pts, pos: Pt, angle: float, margin: float) -> RPoly:
+    """Rectangle in the text's frame (rotated by angle about pos) enclosing
+    the points, grown by margin."""
+    loc = [rotate(x - pos[0], y - pos[1], -angle) for x, y in pts]
+    x0 = min(q[0] for q in loc) - margin
+    x1 = max(q[0] for q in loc) + margin
+    y0 = min(q[1] for q in loc) - margin
+    y1 = max(q[1] for q in loc) + margin
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return RPoly(tuple(place(c, pos, angle) for c in corners), 1)    # 1 nm: rounding
 
 
 def _textbox_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> Optional[RPoly]:
     """Text box on copper: its frame, grown enough to hold the wrapped text
     even if it overflows (every word on its own line, longest word unbroken)."""
-    from .text_bounds import CAP, LINE_PITCH, M_BOT, M_TOP, M_X, line_width, pen_width
+    from .text_bounds import CAP, LINE_PITCH, M_BOT, M_TOP, M_X, line_width
     e = _effects(g)
     if g.get("pts") is not None:
         corners = [conv(_xy(c)) for c in g.get("pts").nodes("xy")]
@@ -986,18 +1025,28 @@ def _textbox_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> Optiona
         return None
     where = f"text box {text[:20]!r}" + (f" in {fp_ref}" if fp_ref else "")
     text = _expand(text, variables, warn, where)
+    frame = RPoly(tuple(_ip(c) for c in corners), 0)
+    if e["ttf"]:
+        angle = float(g.value("angle", 0) or 0)
+        cached = _render_cache_points(g, text, angle)
+        if cached is not None:
+            out = max((signed_dist_point_shape(q, (frame,)) for q in cached), default=0.0)
+            return RPoly(frame.pts, int(math.ceil(max(out, 0.0))) + _width(g) + 1)
     bw = math.hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1])
     bh = math.hypot(corners[3][0] - corners[0][0], corners[3][1] - corners[0][1]) if len(corners) > 3 else 0
     words = text.split() or [""]
     longest = max(line_width(wd, e["w"], e["ttf"]) for wd in words)
+    if "\t" in text:                  # tab stops can make a line wider than its words
+        longest = max([longest] + [line_width(ln, e["w"], e["ttf"]) for ln in text.split("\n")])
     nlines = len(words) + text.count("\n")
     need_h = CAP * e["h"] + (nlines - 1) * LINE_PITCH * max(e["line_spacing"], 1.0) * e["h"]
     pen = pen_width(e["w"], e["thickness"], e["bold"])
     over = max(0.0, longest - bw, need_h - bh)
     grow = over + max(M_X * max(e["w"], e["h"]), M_TOP * e["h"], M_BOT * e["h"]) + pen + _width(g)
     if e["ttf"]:
-        warn(f"copper {where} uses an outline font; its box is an estimate")
-    return RPoly(tuple(_ip(c) for c in corners), int(math.ceil(grow)))
+        warn(f"copper {where} uses an outline font and has no render cache matching its "
+             "text; its box is an estimate")
+    return RPoly(frame.pts, int(math.ceil(grow)))
 
 
 # ----------------------------------------------------------------- writer
@@ -1070,13 +1119,65 @@ def splice(text: str, root: Node, remove: Iterable[Node], add: Iterable[str],
     return "".join(out)
 
 
+def _child_xy_mm(n: Node, head: str) -> tuple[float, float]:
+    a = n.get(head).atoms()
+    return float(a[0]), float(a[1])
+
+
+def _teardrop_touches(item: Node, zone: Node, outline: list) -> bool:
+    """A track, arc or via (same net as the teardrop) reaches the teardrop's
+    outline, in mm with a 1 um tolerance."""
+    tol = 0.001
+    if item.head == "via":
+        c = _child_xy_mm(item, "at")
+        r = float(item.value("size", 0)) / 2
+        return point_in_poly(c, outline) or dist_point_poly_boundary(c, outline) <= r + tol
+    if str(item.value("layer")) != str(zone.value("layer")):
+        return False
+    heads = ("start", "mid", "end") if item.head == "arc" else ("start", "end")
+    pts = [_child_xy_mm(item, h) for h in heads]
+    half = float(item.value("width", 0)) / 2
+    edges = list(zip(outline, outline[1:] + outline[:1]))
+    for a, b in zip(pts, pts[1:]):
+        if point_in_poly(a, outline) or point_in_poly(b, outline):
+            return True
+        if any(dist_seg_seg(a, b, e0, e1) <= half + tol for e0, e1 in edges):
+            return True
+    return False
+
+
+def _stranded_teardrops(root: Node, removed: list) -> list:
+    """Teardrop zones (KiCad 8+, "(attr (teardrop ...))") that touch a removed
+    track or via, or no routing at all. KiCad rebuilds teardrops on demand."""
+    out = []
+    gone = {id(n) for n in removed}
+    by_net: dict[str, list] = {}
+    for n in root.nodes():
+        if n.head in ROUTING_HEADS:
+            by_net.setdefault(str(n.value("net")), []).append(n)
+    for z in root.nodes("zone"):
+        attr = z.get("attr")
+        if attr is None or attr.get("teardrop") is None:
+            continue
+        poly = z.get("polygon")
+        pts = poly.get("pts") if poly is not None else None
+        outline = [(float(x.atoms()[0]), float(x.atoms()[1])) for x in pts.nodes("xy")] if pts else []
+        touching = [id(n) in gone for n in by_net.get(str(z.value("net")), ())
+                    if len(outline) >= 3 and _teardrop_touches(n, z, outline)]
+        if not touching or any(touching):
+            out.append(z)
+    return out
+
+
 def strip_routing(text: str, keep_locked: bool = True) -> str:
     """Remove tracks, arcs and vias (locked ones kept unless keep_locked is
-    False), then tidy what referred to them: a tuning pattern ("generated")
-    with a removed member goes too, and groups lose the removed members (a
+    False), then tidy what referred to them: a teardrop touching a removed
+    track or via (or no routing) goes too, as does a tuning pattern
+    ("generated") with a removed member; groups lose the removed members (a
     group left empty is removed, which may empty its parent group in turn)."""
     root = parse(text)
     rm = [n for n in root.nodes() if n.head in ROUTING_HEADS and not (keep_locked and n.flag("locked"))]
+    rm += _stranded_teardrops(root, rm)
     gone = {str(n.value("uuid")) for n in rm}
 
     def members(n):

@@ -6,6 +6,7 @@ from autorouter.io.kicad_pcb import (BoardFormatError, add_routing, load_board, 
                                      strip_routing)
 from autorouter.io.sexpr import parse
 from autorouter.model import Track, Via
+from autorouter.geometry import poly_area
 
 
 def _text(name):
@@ -142,6 +143,65 @@ class StripTidyTests(unittest.TestCase):
             self.assertEqual([len(g.GetItems()) for g in kb.Groups()], [1])
 
 
+def _teardrop(uid, net, layer, pts):
+    xy = " ".join(f"(xy {x} {y})" for x, y in pts)
+    return (f'\t(zone (net "{net}") (layer "{layer}") (uuid "{uid}") (name "$teardrop_padvia$")\n'
+            f'\t\t(hatch full 0.1) (priority 30000) (attr (teardrop (type padvia)))\n'
+            f'\t\t(connect_pads yes (clearance 0)) (min_thickness 0.0254) (filled_areas_thickness no)\n'
+            f'\t\t(fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))\n'
+            f'\t\t(polygon (pts {xy}))\n\t)\n')
+
+
+class TeardropTests(unittest.TestCase):
+    """KiCad 8+ stores teardrops as zones marked (attr (teardrop ...)). They
+    are copper, not pours, and stripping takes them with their tracks."""
+
+    def _board_text(self):
+        from tests.test_pcbnew_crosscheck import SYNTHETIC
+        if not os.path.exists(SYNTHETIC):
+            self.skipTest("run tests/fixtures/make_synthetic.py first")
+        seg = ('\t(segment (start {} 200) (end {} 200) (width 0.2) (layer "F.Cu") {}(net "{}") '
+               '(uuid "{}"))\n')
+        extra = (
+            seg.format(200, 205, "", "TD1", "bbbbbbbb-0000-0000-0000-000000000001")
+            + _teardrop("cccccccc-0000-0000-0000-000000000001", "TD1", "F.Cu",
+                        [(199.6, 199.7), (200.6, 199.9), (200.6, 200.1), (199.6, 200.3)])
+            + seg.format(210, 215, "(locked yes) ", "TD2", "bbbbbbbb-0000-0000-0000-000000000002")
+            + _teardrop("cccccccc-0000-0000-0000-000000000002", "TD2", "F.Cu",
+                        [(209.6, 199.7), (210.6, 199.9), (210.6, 200.1), (209.6, 200.3)])
+            + _teardrop("cccccccc-0000-0000-0000-000000000005", "TD2", "B.Cu",
+                        [(209.6, 199.7), (210.6, 199.9), (210.6, 200.1), (209.6, 200.3)])
+            + '\t(via (at 220 200) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (locked yes) '
+              '(net "TD3") (uuid "bbbbbbbb-0000-0000-0000-000000000003"))\n'
+            + seg.format(220, 225, "", "TD3", "bbbbbbbb-0000-0000-0000-000000000004")
+            + _teardrop("cccccccc-0000-0000-0000-000000000003", "TD3", "F.Cu",
+                        [(220.25, 199.7), (221, 199.9), (221, 200.1), (220.25, 200.3)])
+            + _teardrop("cccccccc-0000-0000-0000-000000000004", "TD4", "F.Cu",
+                        [(230, 199.7), (231, 199.9), (231, 200.1), (230, 200.3)])
+        )
+        text = _text_of(SYNTHETIC)
+        return text.rstrip()[:-1] + extra + ")\n"
+
+    def test_teardrops_are_not_pours(self):
+        b, _ = read_board(self._board_text(), "x.kicad_pcb")
+        td = [z for z in b.zones if z.teardrop]
+        self.assertEqual(len(td), 5)
+        self.assertTrue(all(z.teardrop == "padvia" and not z.is_pour for z in td))
+        self.assertFalse({"TD1", "TD2", "TD3", "TD4"} & b.zone_nets())
+
+    def test_strip_takes_teardrops_with_their_tracks(self):
+        from autorouter.io.kicad_pcb import strip_routing
+        out = parse(strip_routing(self._board_text()))
+        left = sorted(str(z.value("uuid")) for z in out.nodes("zone")
+                      if z.get("attr") is not None and z.get("attr").get("teardrop") is not None)
+        # kept: only the teardrop on the locked track. Gone: one on a removed track,
+        # one between a locked via and a removed track, one touching nothing, one
+        # on another layer than the locked track.
+        self.assertEqual(left, ["cccccccc-0000-0000-0000-000000000002"])
+        out = parse(strip_routing(self._board_text(), keep_locked=False))
+        self.assertFalse(any(z.get("attr") is not None for z in out.nodes("zone")))
+
+
 def _text_of(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
@@ -163,3 +223,32 @@ class MachiningTests(unittest.TestCase):
         self.assertEqual(len(msg), 1, b.warnings)
         self.assertIn("1 vias and 0 pads", msg[0])
         self.assertIn("tertiary_drill", msg[0])
+
+
+class TextTests(unittest.TestCase):
+    def test_tab_stops_as_measured(self):
+        """KiCad 10.0.8 (w = 1 mm): the glyph after a tab starts 5/21 mm before
+        a multiple of 4 mm; we take the multiple itself."""
+        from autorouter.io.text_bounds import line_width
+        mm_ = 1_000_000
+        for s, stop in [("\tI", 4), ("III\tI", 4), ("IIII\tI", 8), ("IIIIIII\tI", 8),
+                        ("IIIIIIII\tI", 12), ("WWWW\tI", 8), ("WWWWWWW\tI", 12),
+                        ("W" * 12 + "\tI", 16), ("\t\tI", 8), ("I\t\t\tI", 12)]:
+            self.assertAlmostEqual(line_width(s, mm_), (stop + 10 / 21) * mm_, places=3, msg=s)
+
+    def test_stale_render_cache_falls_back_with_a_warning(self):
+        from tests.test_pcbnew_crosscheck import SYNTHETIC
+        if not os.path.exists(SYNTHETIC):
+            self.skipTest("run tests/fixtures/make_synthetic.py first")
+        text = _text_of(SYNTHETIC)
+        b, _ = read_board(text, SYNTHETIC)
+        self.assertFalse([w for w in b.warnings if "outline font" in w], b.warnings)
+        uid = next(str(n.value("uuid")) for n in parse(text).nodes("gr_text") if n.atoms()[0] == "Wide TTF")
+        wide = next(g for g in b.graphics if g.uuid == uid)
+        stale = text.replace('(render_cache "Wide TTF" 20', '(render_cache "Wide TTF!" 20')
+        b2, _ = read_board(stale, SYNTHETIC)
+        self.assertEqual(len([w for w in b2.warnings if "outline font" in w]), 1, b2.warnings)
+        wide2 = next(g for g in b2.graphics if g.uuid == wide.uuid)
+        area = lambda g: abs(poly_area(g.shape[0].pts))
+        self.assertGreater(area(wide2), area(wide))        # the estimate is looser than the cache
+

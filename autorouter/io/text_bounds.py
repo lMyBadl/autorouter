@@ -17,6 +17,17 @@ Model, in the text's local frame (x along the line, y down):
   glyphs that overhang their advance (up to 0.21 of the font size), italic
   slant (0.18 h), knockout margins (h/9 plus the pen), and half the pen.
 
+Tabs (measured): a tab moves to the next stop, every 4 font widths, past both
+the character count and the ink so far (in font widths); centre and right
+justification use the full width, tabs included.
+
+Outline (TrueType) fonts: the reader uses the glyph outlines KiCad saves with
+the text (render_cache) when they match the text. Without them the width is
+estimated at TTF_ADV font widths per character, measured as an upper bound
+over 20 installed fonts (regular, bold, italic): the widest glyph, the (c) of
+Segoe UI Emoji, is 1.90 w; Verdana Bold's % is 1.77 w. Fonts beyond those may
+still be wider, so the reader warns whenever it falls back to this estimate.
+
 Pen: the file's thickness, or KiCad's default w/8 when it is 0; bold text is
 drawn with w/5 whatever the file says. KiCad clamps the drawn pen to a quarter
 of the font size but lays text out with the unclamped value, so the margin uses
@@ -50,7 +61,8 @@ M_TOP = 0.70              # x h, above the block (measured 0.53)
 M_BOT = 0.55              # x h, below the block (measured 0.43)
 M_X = 0.30                # x max(w, h), each side (measured 0.21)
 ITALIC = 0.25             # x h, each side (measured 0.18)
-TTF_ADV = 1.25            # x w per character for outline fonts without a render cache
+TTF_ADV = 2.0             # x w per character for outline fonts without a render cache
+TAB_STOP = 4              # columns (and font widths) between tab stops
 
 
 def advance(ch: str) -> float:
@@ -59,9 +71,24 @@ def advance(ch: str) -> float:
 
 
 def line_width(line: str, w: float, ttf: bool = False) -> float:
-    if ttf:
-        return len(line) * TTF_ADV * w
-    return sum(advance(c) for c in line) * w
+    """Advance width of one line. A tab jumps to the next stop past both the
+    column count and the ink so far (KiCad 10.0.8, measured: seven I's then a
+    tab stop at column 8, seven W's at column 12); the stop is taken a little
+    wide (KiCad lands 5/21 w short of it)."""
+    x = 0.0          # in font widths
+    col = 0
+    ext = 0.0
+    for c in line:
+        if c == "\t":
+            # ink exactly on a stop counts as past it (seven W's are 8 w); the
+            # epsilon keeps float sums like 7.999... from landing a stop short
+            col = max(col // TAB_STOP + 1, int((x + 1e-9) // TAB_STOP) + 1) * TAB_STOP
+            x = float(col)
+        else:
+            x += TTF_ADV if ttf else advance(c)
+            col += 1
+        ext = max(ext, x)
+    return ext * w
 
 
 _VAR = re.compile(r"\$\{([^}]*)\}")

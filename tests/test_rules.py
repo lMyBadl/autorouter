@@ -2,7 +2,7 @@ import os
 import unittest
 
 from tests import ROOT  # noqa: F401
-from autorouter.io.kicad_dru import ItemView, LayerRequired, parse_dru, parse_value
+from autorouter.io.kicad_dru import DruError, ItemView, LayerRequired, parse_dru, parse_value
 from autorouter.io.kicad_pro import parse_project, effective_netclass, pattern_matches
 from autorouter.model import Board, CopperLayer, Pad, Track, Via
 from autorouter.rules import Rules, match_dp_suffix
@@ -165,6 +165,77 @@ class DruTests(unittest.TestCase):
         self.assertEqual(r.clearance(b, c, "F.Cu"), 200_000)
         self.assertEqual(r.min_clearance_any(), 90_000)
 
+    def test_pad_override_beats_rules_and_netclasses(self):
+        """Measured with kicad-cli DRC (tests/drc_probe.py): with an override on
+        either pad, the clearance is the larger override, floored at the board
+        minimum; netclasses and custom rules are not consulted. 0 is no override."""
+        dru = parse_dru('(version 1)\n(rule "r" (constraint clearance (min 0.2mm)) '
+                        '(condition "A.NetName == \'O*\'"))\n')
+        proj = _project([DEFAULT, {"name": "HV", "priority": 0, "clearance": 0.6}],
+                        patterns=[("HV*", "HV")], rules={"min_clearance": 0.15})
+        r = Rules(_board(["O1", "HV1", "D"]), proj, dru)
+
+        def pad(net, ovr):
+            return Pad("U1", "1", "smd", net, (0, 0), 0, ["F.Cu"], {}, local_clearance=ovr)
+
+        t_d = Track((0, 0), (1, 0), 1, "F.Cu", "D")
+        t_hv = Track((0, 0), (1, 0), 1, "F.Cu", "HV1")
+        self.assertEqual(r.clearance(pad("O1", 450_000), t_d, "F.Cu"), 450_000)   # over the rule
+        self.assertEqual(r.clearance(pad("O1", None), t_d, "F.Cu"), 200_000)      # rule applies
+        self.assertEqual(r.clearance(pad("D", 160_000), t_hv, "F.Cu"), 160_000)   # under the netclass
+        self.assertEqual(r.clearance(pad("D", 100_000), t_d, "F.Cu"), 150_000)    # floored
+        self.assertEqual(r.clearance(pad("D", 0), t_hv, "F.Cu"), 600_000)         # 0: no override
+        self.assertEqual(r.clearance(pad("D", 300_000), pad("D", 350_000), "F.Cu"), 350_000)
+
+    def test_hole_clearance_uses_the_hole_owners_override(self):
+        dru = parse_dru("""(version 1)
+(rule "lo" (constraint hole_clearance (min 0.1mm)) (condition "A.NetName == 'LO'"))
+(rule "hi" (constraint hole_clearance (min 0.4mm)) (condition "A.NetName == 'HI'"))
+""")
+        proj = _project([DEFAULT], rules={"min_hole_clearance": 0.25})
+        r = Rules(_board(["LO", "HI", "D"]), proj, dru)
+
+        def npth(ovr):
+            return Pad("H1", "", "np_thru_hole", None, (0, 0), 0, ["F.Cu", "B.Cu"], {},
+                       local_clearance=ovr)
+
+        def track(net):
+            return Track((0, 0), (1, 0), 1, "F.Cu", net)
+
+        self.assertEqual(r.hole_clearance(track("D"), npth(None), "F.Cu"), 250_000)   # board
+        self.assertEqual(r.hole_clearance(track("LO"), npth(None), "F.Cu"), 100_000)  # rule under it
+        self.assertEqual(r.hole_clearance(track("D"), npth(400_000), "F.Cu"), 400_000)
+        self.assertEqual(r.hole_clearance(track("D"), npth(100_000), "F.Cu"), 250_000)
+        self.assertEqual(r.hole_clearance(track("HI"), npth(300_000), "F.Cu"), 300_000)
+        copper = Pad("U1", "1", "smd", "HI", (0, 0), 0, ["F.Cu"], {}, local_clearance=300_000)
+        self.assertEqual(r.hole_clearance(copper, npth(None), "F.Cu"), 400_000)        # copper's ignored
+
+    def test_other_minimums_follow_matching_rules(self):
+        """Hole-to-hole, edge clearance and track width: a matching rule's min,
+        even under the board minimum; else the board minimum."""
+        dru = parse_dru("""(version 1)
+(rule "w" (constraint track_width (min 0.1mm)) (condition "A.NetName == 'W'"))
+(rule "e" (constraint edge_clearance (min 0.2mm)) (condition "A.NetName == 'W'"))
+(rule "h" (constraint hole_to_hole (min 0.1mm)) (condition "A.NetName == 'W'"))
+""")
+        proj = _project([DEFAULT], rules={"min_track_width": 0.2, "min_copper_edge_clearance": 0.5,
+                                          "min_hole_to_hole": 0.25})
+        r = Rules(_board(["W", "D"]), proj, dru)
+        self.assertEqual(r.min_track_width("W", "F.Cu"), 100_000)
+        self.assertEqual(r.min_track_width("D", "F.Cu"), 200_000)
+        self.assertEqual(r.min_legal_width("W"), 100_000)
+        self.assertEqual(r.neckdown_floor("W", "F.Cu", 150_000), 150_000)
+        self.assertEqual(r.track_width("W", "F.Cu"), 250_000)                  # netclass width
+        tw, td = Track((0, 0), (1, 0), 1, "F.Cu", "W"), Track((0, 0), (1, 0), 1, "F.Cu", "D")
+        self.assertEqual(r.edge_clearance(tw, "F.Cu"), 200_000)
+        self.assertEqual(r.edge_clearance(td, "F.Cu"), 500_000)
+        pad = Pad("U1", "1", "smd", "D", (0, 0), 0, ["F.Cu"], {}, local_clearance=800_000)
+        self.assertEqual(r.edge_clearance(pad, "F.Cu"), 500_000)               # override ignored
+        vw = Via((0, 0), 600_000, 300_000, ("F.Cu", "B.Cu"), "W")
+        vd = Via((0, 0), 600_000, 300_000, ("F.Cu", "B.Cu"), "D")
+        self.assertEqual(r.hole_to_hole(vw, vw), 100_000)
+        self.assertEqual(r.hole_to_hole(vd, vd), 250_000)
+
     def test_symmetric_condition(self):
         dru = parse_dru("""(version 1)
 (rule "pad-track" (constraint clearance (min 0.5mm)) (condition "A.Type == 'Pad' && B.Type == 'Track'"))""")
@@ -196,13 +267,22 @@ class DruTests(unittest.TestCase):
         self.assertEqual([r.name for r in dru.rules], ["HV", "after"])
         self.assertEqual(dru.warnings, [])
 
-    def test_unparseable_file_is_one_loud_warning(self):
-        dru = parse_dru("""(version 1)
+    def test_unreadable_file_stops_the_run(self):
+        """KiCad refuses to run DRC on a rules file that does not parse;
+        routing without its (usually tightening) rules could break them."""
+        with self.assertRaises(DruError):
+            parse_dru("""(version 1)
 (rule "a" (constraint clearance (min 1mm))))
 (rule "b" (constraint clearance (min 2mm)))""")
+        with self.assertRaises(DruError) as cm:        # a condition that does not parse
+            parse_dru('(version 1)\n(rule "a" (constraint clearance (min 1mm)) '
+                      '(condition "A.NetName == \'X\' &&"))\n')
+        self.assertIn("'a'", str(cm.exception))
+        # parses, but uses something we do not support: skipped with a warning
+        dru = parse_dru('(version 1)\n(rule "a" (constraint clearance (min 1mm)) '
+                        '(condition "A.isPlated() && A.fancyNew()"))\n')
         self.assertEqual(dru.rules, [])
         self.assertEqual(len(dru.warnings), 1)
-        self.assertIn("all custom rules ignored", dru.warnings[0])
 
     def test_exists_on_layer_checks_the_items_layers(self):
         dru = parse_dru("""(version 1)

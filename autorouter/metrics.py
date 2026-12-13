@@ -145,7 +145,7 @@ def plane_layers(board: Board, loops, frac: float = 0.8) -> list[str]:
     area = outline_area(loops)
     out = [c.name for c in board.copper if c.kind == "power"]
     for z in board.zones:
-        if z.is_rule_area or not z.net or not z.outlines:
+        if not z.is_pour or not z.net or not z.outlines:
             continue
         za = sum(abs(poly_area(o)) for o in z.outlines if len(o) >= 3)
         if area > 0 and za >= frac * area:

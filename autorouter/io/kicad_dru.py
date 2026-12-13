@@ -101,6 +101,15 @@ class Unsupported(Exception):
     pass
 
 
+class ConditionSyntaxError(Unsupported):
+    """The condition does not parse at all (not merely an unsupported feature)."""
+
+
+class DruError(ValueError):
+    """The rules file cannot be used. KiCad refuses to run DRC on such a file,
+    and routing without its rules could break them, so the run stops."""
+
+
 class PositionDependent(Exception):
     """The condition asks where the item is, and the view has no position."""
 
@@ -121,7 +130,7 @@ def _tokens(s: str):
     while pos < len(s):
         m = _TOK.match(s, pos)
         if not m or m.end() == pos:
-            raise Unsupported(f"cannot parse condition near {s[pos:pos + 15]!r}")
+            raise ConditionSyntaxError(f"cannot parse condition near {s[pos:pos + 15]!r}")
         pos = m.end()
         op, string, num, ident = m.groups()
         if op:
@@ -211,14 +220,14 @@ class _Parser:
     def take(self, kind=None, val=None):
         tk = self.peek()
         if (kind and tk[0] != kind) or (val and tk[1] != val):
-            raise Unsupported(f"unexpected token {tk[1]!r}")
+            raise ConditionSyntaxError(f"unexpected token {tk[1]!r}")
         self.i += 1
         return tk
 
     def parse(self):
         f = self.or_()
         if self.i != len(self.t):
-            raise Unsupported(f"trailing tokens in condition")
+            raise ConditionSyntaxError("trailing tokens in condition")
         return f
 
     def or_(self):
@@ -296,6 +305,8 @@ class _Parser:
                     args = []
                     while self.peek() != ("op", ")"):
                         k2, a = self.take()
+                        if k2 in (None, "op"):
+                            raise ConditionSyntaxError(f"unexpected {a!r} in arguments")
                         if k2 not in ("str", "num"):
                             raise Unsupported(f"argument {a!r}")
                         args.append(a)
@@ -313,7 +324,9 @@ class _Parser:
             if v == "L":
                 return lambda A, B, L: L or ""
             raise Unsupported(f"identifier {v!r}")
-        raise Unsupported(f"unexpected {v!r}")
+        if kind is None:
+            raise ConditionSyntaxError("condition ends too early")
+        raise ConditionSyntaxError(f"unexpected {v!r}")
 
 
 def compile_condition(text: str):
@@ -337,12 +350,15 @@ def strip_comments(text: str) -> str:
 
 
 def parse_dru(text: str) -> DruResult:
+    """Parse a rules file. Raises DruError if the file or a rule's condition
+    does not parse; rules or constraints that parse but are not supported are
+    skipped with a warning."""
     res = DruResult()
     try:
         root = parse("(dru " + strip_comments(text) + "\n)")
     except SExprError as e:
-        res.messages.append(("warning", f"could not parse .kicad_dru ({e}); all custom rules ignored"))
-        return res
+        raise DruError(f".kicad_dru does not parse ({e}); KiCad will not run DRC on it either. "
+                       "Fix the rules file first.") from None
     for i, r in enumerate(root.nodes("rule")):
         name = r.atoms()[0] if r.atoms() else f"rule {i + 1}"
         layer = r.value("layer")
@@ -351,6 +367,10 @@ def parse_dru(text: str) -> DruResult:
         if cond_text.strip():
             try:
                 cond = compile_condition(cond_text)
+            except ConditionSyntaxError as e:
+                raise DruError(f"rule {name!r}: condition does not parse ({e}): {cond_text.strip()}; "
+                               "KiCad will not run DRC on this file either. Fix the rules file "
+                               "first.") from None
             except Unsupported as e:
                 res.messages.append(("warning", f"rule {name!r} skipped: condition uses {e} "
                                                 f"(not supported): {cond_text.strip()}"))

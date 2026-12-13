@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 from . import kicad_cli
-from .io.kicad_dru import load_dru
+from .io.kicad_dru import DruError, load_dru
 from .io.kicad_pcb import MIN_VERSION, board_version, load_board
 from .io.kicad_pro import load_project
 from .metrics import feasibility_bound
@@ -54,13 +54,20 @@ def cmd_info(a) -> int:
 
 def _info(a, board, path) -> int:
     proj = load_project(path)
-    dru = load_dru(path)
+    try:
+        dru = load_dru(path)
+    except DruError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     rules = Rules(board, proj, dru)
     print(f"{os.path.basename(a.board)}: format {board.version}, copper {', '.join(board.copper_names)}")
     print(f"  {len(board.footprints)} footprints, {len(board.pads)} pads, {len(board.nets)} nets, "
           f"{len(board.tracks)} tracks, {len(board.vias)} vias")
-    zones = [z for z in board.zones if not z.is_rule_area]
+    zones = [z for z in board.zones if z.is_pour]
     print(f"  zones: " + (", ".join(f"{z.net}@{'/'.join(z.layers)}" for z in zones) or "none"))
+    teardrops = [z for z in board.zones if z.teardrop]
+    if teardrops:
+        print(f"  teardrops: {len(teardrops)} (copper, not pours)")
     areas = [z for z in board.zones if z.is_rule_area]
     blocking = [z for z in areas if z.keepout.any_routing()]
     print(f"  rule areas: {len(areas)} ({len(blocking)} block tracks or vias)")

@@ -4,8 +4,18 @@ The router core never imports pcbnew. Here it is the reference: pad polygons
 (both ways), flashed layers, copper graphics and text, footprint zones, own
 clearances and effective netclass names must match what KiCad computes.
 
-Boards: the six bench boards plus tests/fixtures/synthetic (built by
+Boards: the bench boards plus tests/fixtures/synthetic (built by
 tests/fixtures/make_synthetic.py), which covers what the demos do not.
+
+pcbnew.LoadBoard (KiCad 10.0.8) often blocks, using no CPU, on the Feather
+demo (8 layers, 263 teardrop zones); the low-level file reader
+(PCB_IO_KICAD_SEXPR) reads it in about a second, so the wait is in
+LoadBoard's project / DRC setup. It blocked every time with the teardrops in
+our tries, and without them sometimes, so the Feather is left out here
+(PCBNEW_SKIP) and can be run by hand with AUTOROUTER_CROSSCHECK_ONLY=feather
+(through a copy without teardrop zones, loaded by both sides). Teardrop
+reading has its own tests in test_kicad_pcb; the bench covers the Feather
+with kicad-cli.
 """
 
 import math
@@ -31,8 +41,11 @@ except ImportError:  # pragma: no cover
 
 TOL = 2_000      # nm; KiCad arc approximation (max error 1 µm requested below) + rounding
 SYNTHETIC = os.path.join(ROOT, "tests", "fixtures", "synthetic", "synthetic.kicad_pcb")
+PCBNEW_SKIP = {"feather"}        # pcbnew.LoadBoard blocks on it (see above)
+ONLY = os.environ.get("AUTOROUTER_CROSSCHECK_ONLY")
 BOARDS = {name: board_path(name) for name in TARGETS}
 BOARDS["synthetic"] = SYNTHETIC
+BOARDS = {n: p for n, p in BOARDS.items() if (n == ONLY if ONLY else n not in PCBNEW_SKIP)}
 
 
 def _poly_set(item, layer_id):
@@ -125,23 +138,70 @@ def _outward_slack(p, b):
     return 3 * b.max_error + 10 if p.shape_name == "custom" else 0
 
 
+def _without_teardrops(path, workdir):
+    """The board itself, or a copy (with its project and rules files) whose
+    teardrop zones are removed, for pcbnew.LoadBoard's sake (see the module
+    docstring)."""
+    import shutil
+    from autorouter.io.kicad_pcb import splice
+    from autorouter.io.sexpr import parse
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if "(teardrop" not in text:
+        return path
+    root = parse(text)
+    td = [z for z in root.nodes("zone")
+          if z.get("attr") is not None and z.get("attr").get("teardrop") is not None]
+    if not td:
+        return path
+    stem = os.path.splitext(os.path.basename(path))[0]
+    d = os.path.join(workdir, stem)
+    os.makedirs(d, exist_ok=True)
+    for ext in (".kicad_pro", ".kicad_dru"):
+        src = os.path.splitext(path)[0] + ext
+        if os.path.exists(src):
+            shutil.copy(src, d)
+    out = os.path.join(d, stem + ".kicad_pcb")
+    with open(out, "w", encoding="utf-8", newline="") as f:
+        f.write(splice(text, root, td, []))
+    return out
+
+
 @unittest.skipIf(pcbnew is None, "pcbnew not importable (run with KiCad's Python)")
 @unittest.skipUnless(os.path.exists(board_path("ecc83_pp")), "run `bench.py prepare` first")
 @unittest.skipUnless(os.path.exists(SYNTHETIC), "run tests/fixtures/make_synthetic.py first")
+@unittest.skipUnless(all(os.path.exists(p) for p in BOARDS.values()), "a board is missing")
 class PcbnewCrossCheck(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        import tempfile
+        cls._tmp = tempfile.TemporaryDirectory()
         cls.loaded = {}
         for name, path in BOARDS.items():
+            path = _without_teardrops(path, cls._tmp.name)
             b = load_board(path)
             cls.loaded[name] = (b, Rules(b, load_project(path), load_dru(path)), pcbnew.LoadBoard(path))
 
+    @classmethod
+    def tearDownClass(cls):
+        cls.loaded = {}
+        cls._tmp.cleanup()
+
     def _pairs(self, name):
+        """(our pad, KiCad's pad) by footprint reference, number and uuid. Pads
+        can share all three (the Feather's J1 has an oval and a rect pad "1"
+        with one uuid; KiCad keeps both), so the k-th of each key pairs with
+        the k-th: both sides list pads in file order."""
         b, rules, kb = self.loaded[name]
-        ours = {(p.footprint, p.number, p.uuid): p for p in b.pads}
+        ours: dict = {}
+        for p in b.pads:
+            ours.setdefault((p.footprint, p.number, p.uuid), []).append(p)
+        seen: dict = {}
         for fp in kb.GetFootprints():
             for kp in fp.Pads():
-                yield ours[(fp.GetReference(), kp.GetNumber(), kp.m_Uuid.AsString())], kp, kb, rules
+                key = (fp.GetReference(), kp.GetNumber(), kp.m_Uuid.AsString())
+                k = seen[key] = seen.get(key, -1) + 1
+                yield ours[key][k], kp, kb, rules
 
     def test_pad_polygons(self):
         """KiCad's pad outline lies on ours, and ours on KiCad's (sampled both
@@ -246,7 +306,7 @@ class PcbnewCrossCheck(unittest.TestCase):
 
     def test_random_text_boxes_enclose_kicad(self):
         """Seeded random text (all justifications, angles, mirror, bold,
-        italic, knockout, markup, multi-line) stays inside our box."""
+        italic, knockout, markup, multi-line, tabs) stays inside our box."""
         import random
         from autorouter.io.text_bounds import text_box, unbounded_reason
         H = {"left": pcbnew.GR_TEXT_H_ALIGN_LEFT, "center": pcbnew.GR_TEXT_H_ALIGN_CENTER,
@@ -263,6 +323,9 @@ class PcbnewCrossCheck(unittest.TestCase):
                 s = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 10)))
                 if rng.random() < 0.3:
                     s = rng.choice(["~{%s}", "%s_{2}", "x^{%s}"]) % s
+                if rng.random() < 0.3:
+                    k = rng.randint(0, len(s))
+                    s = s[:k] + "\t" * rng.randint(1, 3) + s[k:]
                 lines.append(s)
             text = "\n".join(lines)
             if unbounded_reason(text):
@@ -296,6 +359,54 @@ class PcbnewCrossCheck(unittest.TestCase):
             self.assertLessEqual(worst, 0, (text, w, h, th, ang, hj, vj, mirror, italic, bold, ko))
             checked += 1
         self.assertGreater(checked, 400)
+
+    def test_random_outline_font_estimate_encloses_kicad(self):
+        """Outline-font text without a render cache: the estimate (TTF_ADV per
+        character) holds for every installed font of a set measured wide."""
+        import random
+        from autorouter.io.text_bounds import text_box
+        fonts = ["Arial", "Arial Black", "Segoe UI", "Verdana", "Tahoma", "Georgia",
+                 "Comic Sans MS", "Lato", "Segoe Script"]
+        rng = random.Random(1213)
+        alphabet = [chr(o) for o in range(33, 127)] + list("ÄÖÜÉçßµ°±©®€Ω—Œ")
+        kb = pcbnew.BOARD()
+        checked = 0
+        for _ in range(300):
+            face = rng.choice(fonts)
+            text = "\n".join("".join(rng.choice(alphabet) for _ in range(rng.randint(1, 8)))
+                             for _ in range(rng.choice([1, 1, 2])))
+            w = int(rng.uniform(0.5, 2.5) * 1e6)
+            h = rng.choice([w, int(rng.uniform(0.5, 2.5) * 1e6)])
+            ang = rng.choice([0, 90, 30, rng.uniform(0, 360)])
+            hj = rng.choice(["left", "center", "right"])
+            bold, italic, mirror = rng.random() < .3, rng.random() < .3, rng.random() < .3
+            t = pcbnew.PCB_TEXT(kb)
+            t.SetText(text)
+            t.SetLayer(pcbnew.F_Cu)
+            t.SetTextSize(pcbnew.VECTOR2I(w, h))
+            t.SetTextThickness(int(0.15e6))
+            t.SetBold(bold)
+            t.SetItalic(italic)
+            t.SetMirrored(mirror)
+            t.SetUnresolvedFontName(face)
+            t.ResolveFont(None)
+            if t.GetFontName() != face:
+                continue                   # not installed here
+            t.SetHorizJustify({"left": pcbnew.GR_TEXT_H_ALIGN_LEFT, "center": pcbnew.GR_TEXT_H_ALIGN_CENTER,
+                               "right": pcbnew.GR_TEXT_H_ALIGN_RIGHT}[hj])
+            t.SetTextAngleDegrees(ang)
+            pos = (int(rng.uniform(-50, 50) * 1e6), int(rng.uniform(-50, 50) * 1e6))
+            t.SetPosition(pcbnew.VECTOR2I(*pos))
+            pts = _poly_points(t, pcbnew.F_Cu)
+            if len(pts) < 3:
+                continue
+            box = text_box(text, pos, ang, w, h, t.GetTextThickness(), hj, "center", mirror, italic,
+                           bold, False, 1.0, True)
+            worst = max(signed_dist_point_shape(q, (box,)) for q in pts)
+            self.assertLessEqual(worst, 0, (face, text, w, h, ang, hj, bold, italic, mirror))
+            checked += 1
+        if checked < 100:
+            self.skipTest(f"only {checked} outline-font cases (fonts not installed)")
 
     def test_own_clearance_and_netclass(self):
         for name in self.loaded:

@@ -8,7 +8,8 @@
 
 [bench]
 warning_allowlist = []
-boards = ["ecc83_pp", "pic_programmer", "multichannel_mixer_unrouted", "stickhub", "video", "coldfire"]
+boards = ["ecc83_pp", "pic_programmer", "multichannel_mixer_unrouted", "stickhub", "video", "coldfire",
+          "feather"]
 parallel_drc = 3
 
 # Source boards come from the KiCad demos; `bench.py prepare` copies them here
@@ -36,3 +37,8 @@ pro = "video/video.kicad_pro"
 [boards.coldfire]
 pcb = "kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb"
 pro = "kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pro"
+
+# 263 teardrops (KiCad 8+ teardrop zones): stripping must take them with their tracks
+[boards.feather]
+pcb = "royalblue54L_feather/RoyalBlue54L-Feather.kicad_pcb"
+pro = "royalblue54L_feather/RoyalBlue54L-Feather.kicad_pro"

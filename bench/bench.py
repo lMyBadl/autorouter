@@ -51,9 +51,9 @@ def demos_dir() -> str:
 
 # ----------------------------------------------------------------- prepare
 
-def prepare(cfg):
+def prepare(cfg, names=None):
     src_root = demos_dir()
-    for name in cfg["bench"]["boards"]:
+    for name in names or cfg["bench"]["boards"]:
         spec = cfg["boards"][name]
         d = os.path.join(BOARDS, name)
         os.makedirs(d, exist_ok=True)
@@ -247,10 +247,10 @@ def main(argv=None):
     ap.add_argument("--boards", default="")
     a = ap.parse_args(argv)
     cfg = load_config()
-    if a.cmd == "prepare":
-        prepare(cfg)
-        return 0
     boards = [b for b in (a.boards.split(",") if a.boards else cfg["bench"]["boards"]) if b]
+    if a.cmd == "prepare":
+        prepare(cfg, boards)
+        return 0
     engines = [e for e in a.engines.split(",") if e]
     rows = []
     with cf.ThreadPoolExecutor(max_workers=cfg["bench"].get("parallel_drc", 3)) as pool:

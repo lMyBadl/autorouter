@@ -7,8 +7,9 @@ padstack pads and vias, chamfered/trapezoid/rotated pads, drill offsets and
 slots, custom pads with arcs, footprint clearance overrides, zones and rule
 areas inside rotated footprints, a rotated B.Cu footprint, every "remove
 unused layers" mode, copper shapes and text (board and footprint, knockout,
-mirrored, multi-line, bold/italic), a text box, NPTH holes, and a net in two
-netclasses. The .kicad_pro next to it holds the netclasses.
+mirrored, multi-line, bold/italic, outline fonts with their render cache), text
+boxes, NPTH holes, and a net in two netclasses. The .kicad_pro next to it holds
+the netclasses.
 
 KiCad saves the board, so the file is in KiCad's own format. The tests compare
 our reader with pcbnew on this file.
@@ -283,6 +284,36 @@ def build() -> pcbnew.BOARD:
     tb.SetBorderEnabled(True)
     tb.SetBorderWidth(int(0.15 * MM))
     b.Add(tb)
+    # outline-font (TrueType) copper text: KiCad saves the glyph outlines with
+    # it (render_cache), which the reader uses
+    def ttf(t, face, bold=False):
+        t.SetBold(bold)
+        t.SetUnresolvedFontName(face)
+        t.ResolveFont(None)
+        return t
+    ttf(text("Wide TTF", pcbnew.F_Cu, (22, 48.3), (1.0, 1.0), 0.15, 20), "Arial Black")
+    ttf(text("Knock TTF", pcbnew.In2_Cu, (40, 48.3), (1.0, 1.2), 0.15, 0, SetIsKnockout=True),
+        "Verdana", bold=True)
+    ttf(text("Mirror TTF", pcbnew.B_Cu, (58, 48.3), (0.9, 0.9), 0.15, 200, SetMirrored=True,
+             SetHorizJustify=pcbnew.GR_TEXT_H_ALIGN_RIGHT), "Segoe UI", bold=True)
+    tt = pcbnew.PCB_TEXT(u1)
+    tt.SetText("FP TTF")
+    tt.SetLayer(pcbnew.F_Cu)
+    tt.SetTextSize(V(0.9, 0.9))
+    tt.SetTextThickness(int(0.15 * MM))
+    u1.Add(tt)
+    tt.SetPosition(u1.GetPosition() + V(-6, 7))
+    tt.SetTextAngleDegrees(-25)
+    ttf(tt, "Georgia", bold=True)
+    tb2 = pcbnew.PCB_TEXTBOX(b)
+    tb2.SetLayer(pcbnew.In1_Cu)
+    tb2.SetStart(V(18, 30))
+    tb2.SetEnd(V(28, 35))
+    tb2.SetText("Outline font text box")
+    tb2.SetTextSize(V(1.0, 1.0))
+    tb2.SetTextThickness(int(0.15 * MM))
+    ttf(tb2, "Arial")
+    b.Add(tb2)
     tbk = b.GetTitleBlock()
     tbk.SetTitle("SYNTHETIC")
     tbk.SetRevision("B")

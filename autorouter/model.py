@@ -144,10 +144,16 @@ class Zone:
     footprint: Optional[str] = None          # owning footprint, if any
     uuid: str = ""
     outline_sag: int = 0                     # arcs in the outline: true edge up to this far outside
+    teardrop: str = ""                       # KiCad 8+ teardrop ("padvia" / "track_end"): copper, not a pour
 
     @property
     def is_rule_area(self) -> bool:
         return self.keepout is not None
+
+    @property
+    def is_pour(self) -> bool:
+        """A copper pour: not a rule area and not a teardrop."""
+        return self.keepout is None and not self.teardrop
 
 
 @dataclass
@@ -225,4 +231,5 @@ class Board:
         return {k: out[k] for k in sorted(out)}
 
     def zone_nets(self) -> set[str]:
-        return {z.net for z in self.zones if z.net and not z.is_rule_area}
+        """Nets that own a copper pour (teardrops do not count)."""
+        return {z.net for z in self.zones if z.net and z.is_pour}

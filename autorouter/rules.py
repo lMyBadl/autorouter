@@ -1,15 +1,21 @@
 """Design-rule resolution: effective netclass, clearances, widths, via sizes.
 
-Clearance between two items on a layer (KiCad's order, pinned by the DRC
-probe in tests/test_drc_probe.py to 1 um):
-1. the last matching custom rule (.kicad_dru) with a ``clearance`` constraint,
-   condition tried with (A, B) and (B, A); this wins even when it is below the
-   board minimum clearance;
-2. otherwise the larger of the two items' own clearances, where an item's own
-   clearance is its local override (pad, else footprint; a zone's own
-   clearance) or its netclass value, never below the board minimum.
-Hole and edge clearances still keep the board minimum as a floor under custom
-rules; that is conservative and not yet probed.
+KiCad's order, pinned to 1 um by the DRC probe (tests/drc_probe.py):
+
+Clearance between two items on a layer:
+1. if either item is a pad with a clearance override (its own, else its
+   footprint's; 0 means none), the larger override, never below the board
+   minimum clearance; netclasses and custom rules are not consulted;
+2. else the last matching custom rule (.kicad_dru) with a ``clearance``
+   constraint, condition tried with (A, B) and (B, A); this wins even when it
+   is below the board minimum clearance;
+3. else the larger of the two items' own clearances (netclass value; a zone's
+   own clearance if larger), never below the board minimum.
+Hole clearance: the hole owner's override (floored at the board minimum hole
+clearance), else the last matching rule, else the board minimum. Hole-to-hole,
+edge clearance and track width: the last matching rule, else the board
+minimum; overrides play no part. In every case a custom rule may go below the
+board minimum.
 
 Every query that can meet a layer-scoped custom rule must say which layer it is
 about. Queries about an item that spans layers with no single layer (via size,
@@ -228,24 +234,24 @@ class Rules:
                 found = con
         return found
 
-    def _strictest_min(self, kind: str, A: ItemView, B: Optional[ItemView],
-                       layers: Iterable[str]) -> int:
-        """Largest ``min`` over the given layers (0 when nothing matches)."""
-        best = 0
-        for ln in layers:
-            c = self.custom(kind, A, B, ln)
-            if c is not None and c.min is not None:
-                best = max(best, c.min)
-        return best
-
     # ------------------------------------------------------------ clearances
+
+    @staticmethod
+    def clearance_override(item) -> Optional[int]:
+        """A pad's local clearance override (its own, else its footprint's), or
+        None. A value of 0 is no override: KiCad then uses the netclass, and a
+        pad's own 0 still hides the footprint's value (probed)."""
+        if isinstance(item, Pad) and item.local_clearance:
+            return item.local_clearance
+        return None
 
     def own_clearance(self, item, layer: Optional[str] = None) -> int:
         """Item's own clearance, as pcbnew's GetOwnClearance reports it:
-        local override (pad, else footprint), else netclass; never below the
-        board minimum (verified against pcbnew on the demo boards)."""
-        if isinstance(item, Pad) and item.local_clearance is not None:
-            val = item.local_clearance
+        local override, else netclass (a zone: the larger of its own clearance
+        and its netclass); never below the board minimum."""
+        o = self.clearance_override(item)
+        if o is not None:
+            val = o
         elif isinstance(item, Zone) and not item.is_rule_area:
             val = max(item.clearance, self.netclass(item.net).clearance)
         else:
@@ -264,6 +270,11 @@ class Rules:
 
     def clearance(self, a, b, layer: Optional[str] = None) -> int:
         layer = self._query_layer(a, b, layer)
+        overrides = [o for o in (self.clearance_override(a), self.clearance_override(b))
+                     if o is not None]
+        if overrides:
+            # an override beats netclasses and custom rules; board minimum is its floor
+            return max(max(overrides), self.br.min_clearance)
         A, B = self.view(a, layer), self.view(b, layer)
         c = self.custom("clearance", A, B, layer)
         if c is not None and c.min is not None:
@@ -271,31 +282,61 @@ class Rules:
         return max(self.own_clearance(a, layer), self.own_clearance(b, layer))
 
     def hole_clearance(self, copper, hole_owner, layer: str) -> int:
+        """Copper to another item's drilled hole. Only the hole owner's
+        override counts (floored at the board minimum hole clearance); else the
+        last matching custom rule, which may go below the board minimum; else
+        the board minimum. Netclasses play no part (probed)."""
+        o = self.clearance_override(hole_owner)
+        if o is not None:
+            return max(o, self.br.min_hole_clearance)
         c = self.custom("hole_clearance", self.view(copper, layer), self.view(hole_owner, layer), layer)
-        val = c.min if c is not None and c.min is not None else 0
-        return max(val, self.br.min_hole_clearance)
+        if c is not None and c.min is not None:
+            return c.min
+        return self.br.min_hole_clearance
+
+    def _rule_or_board(self, kind: str, A: ItemView, B: Optional[ItemView],
+                       layers: Iterable[str], board_min: int) -> int:
+        """Per layer, the last matching custom rule's min (it may be below the
+        board minimum), else the board minimum; the strictest layer wins."""
+        best = None
+        for ln in layers:
+            c = self.custom(kind, A, B, ln)
+            v = c.min if c is not None and c.min is not None else board_min
+            best = v if best is None else max(best, v)
+        return board_min if best is None else best
 
     def hole_to_hole(self, a, b) -> int:
         layers = sorted(set(self.item_layers(a)) & set(self.item_layers(b))) or self.item_layers(a)
-        val = self._strictest_min("hole_to_hole", self.view(a), self.view(b), layers)
-        return max(val, self.br.min_hole_to_hole)
+        return self._rule_or_board("hole_to_hole", self.view(a), self.view(b), layers,
+                                   self.br.min_hole_to_hole)
 
     def edge_clearance(self, item, layer: Optional[str] = None) -> int:
+        """Copper to board edge. Pad and footprint overrides do not apply (probed)."""
         layers = [layer] if layer is not None else self.item_layers(item)
-        val = self._strictest_min("edge_clearance", self.view(item, layer), None, layers)
-        return max(val, self.br.min_copper_edge_clearance)
+        return self._rule_or_board("edge_clearance", self.view(item, layer), None, layers,
+                                   self.br.min_copper_edge_clearance)
 
     def min_clearance_any(self) -> int:
         """Smallest clearance any pair of items could legally have on this board:
-        own clearances are floored by the board minimum, custom rules are not."""
+        overrides and own clearances are floored by the board minimum, custom
+        rules are not."""
         own = [nc.clearance for nc in self.proj.classes.values() if nc.clearance is not None]
-        own += [p.local_clearance for p in self.board.pads if p.local_clearance is not None]
+        own += [p.local_clearance for p in self.board.pads if p.local_clearance]
         rules = [c.min for r, c in self._rules_by_kind.get("clearance", ()) if c.min is not None]
         return min([max(min(own, default=0), self.br.min_clearance), *rules])
 
     # ------------------------------------------------------------ sizes
 
+    def min_track_width(self, net: Optional[str], layer: str) -> int:
+        """Narrowest track DRC accepts for this net on this layer: the last
+        matching track_width rule's min, which may be below the board minimum
+        (probed), else the board minimum."""
+        return self._rule_or_board("track_width", self.track_view(net, layer), None, [layer],
+                                   self.br.min_track_width)
+
     def track_width(self, net: Optional[str], layer: str) -> int:
+        """Width to route with: netclass width, set by a matching rule's opt
+        and clamped to its min/max; never below the narrowest legal width."""
         nc = self.netclass(net)
         w = nc.track_width
         c = self.custom("track_width", self.track_view(net, layer), None, layer)
@@ -306,17 +347,16 @@ class Rules:
                 w = max(w, c.min)
             if c.max is not None:
                 w = min(w, c.max)
-        return max(w, self.br.min_track_width)
+        return max(w, self.min_track_width(net, layer))
 
     def neckdown_floor(self, net: Optional[str], layer: str, config_floor: int = 0) -> int:
-        """Narrowest legal width near fine-pitch pads: board minimum, DRU min, config floor."""
-        c = self.custom("track_width", self.track_view(net, layer), None, layer)
-        dru_min = c.min if c is not None and c.min is not None else 0
-        return max(self.br.min_track_width, dru_min, config_floor)
+        """Narrowest width to neck down to near fine-pitch pads: the narrowest
+        legal width, or the config floor if that is wider."""
+        return max(self.min_track_width(net, layer), config_floor)
 
     def min_legal_width(self, net: Optional[str]) -> int:
         """Narrowest width DRC accepts for this net on any copper layer."""
-        return min(self.neckdown_floor(net, ln) for ln in self.board.copper_names)
+        return min(self.min_track_width(net, ln) for ln in self.board.copper_names)
 
     def via_size(self, net: Optional[str]) -> tuple[int, int]:
         """Through-via diameter and drill: netclass, raised by custom rules on
