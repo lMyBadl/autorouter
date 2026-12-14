@@ -1,10 +1,19 @@
 """.kicad_dru custom design rules: full parse, evaluation of a supported subset.
 
-Every rule, constraint or condition the router does not apply produces a
-message. Nothing is skipped silently:
-- ``warning``: it could change where copper may go, and the router ignores it.
-  ``--strict`` turns these into a failure.
-- ``note``: it does not affect routing (silkscreen, courtyards, mask, text).
+Whether a rules file is valid is KiCad's call, not ours. ``load_dru`` asks
+kicad-cli (``kicad_cli.rules_accepted``), because KiCad 10.0.8 handles a file
+with any error by ignoring every rule in it: kicad-cli's DRC says nothing and
+the PCB editor reports the error. So:
+
+- KiCad rejects the file: the run stops (``DruError``).
+- KiCad accepts it: a rule the router cannot read or does not support is
+  skipped with a ``warning`` (``--strict`` makes that a failure). A ``note``
+  marks one that does not affect routing (silkscreen, courtyards, mask, text).
+- kicad-cli is not available: a part the router cannot read stops the run,
+  because nothing can tell whether KiCad would use it.
+
+The condition grammar follows KiCad's, as measured with kicad-cli DRC; see
+``_Parser``.
 """
 
 from __future__ import annotations
@@ -22,18 +31,20 @@ NOT_ROUTING = {"courtyard_clearance", "silk_clearance", "text_height", "text_thi
                "solder_mask_expansion", "solder_paste_abs_margin", "solder_paste_rel_margin",
                "bridged_mask", "assertion"}
 
-_UNITS = {"mm": 1_000_000, "mil": 25_400, "mils": 25_400, "in": 25_400_000, "inch": 25_400_000,
-          "um": 1_000, "nm": 1, "deg": None}
+# Units KiCad 10.0.8 accepts (measured with kicad-cli; case-sensitive). Anything
+# else (um, nm, thou, mils, inch, MM, or no unit at all) makes KiCad reject the
+# whole file. Conditions also accept deg, which is a plain number there.
+_LENGTH_UNITS = {"mm": 1_000_000, "mil": 25_400, "in": 25_400_000}
+_NUMBER = r"[0-9]+(?:\.[0-9]*)?"
 
 
 def parse_value(s: str) -> Optional[int]:
-    m = re.fullmatch(r"\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*([a-zA-Z]*)\s*", str(s))
-    if not m:
+    """A constraint value in nm: a number and a unit (mm, mil or in), with or
+    without a space between them. None if KiCad would not accept it."""
+    m = re.fullmatch(r"\s*(" + _NUMBER + r"|\.[0-9]+)\s*([a-zA-Z]*)\s*", str(s))
+    if not m or m.group(2) not in _LENGTH_UNITS:
         return None
-    unit = m.group(2).lower() or "mm"
-    if unit not in _UNITS or _UNITS[unit] is None:
-        return None
-    return int(round(float(m.group(1)) * _UNITS[unit]))
+    return int(round(float(m.group(1)) * _LENGTH_UNITS[m.group(2)]))
 
 
 @dataclass
@@ -72,6 +83,11 @@ class Rule:
 class DruResult:
     rules: list[Rule] = field(default_factory=list)
     messages: list[tuple[str, str]] = field(default_factory=list)   # (level, text)
+    # parts the router cannot read at all (file syntax, condition syntax, a
+    # value without a known unit); their rules are skipped. load_dru decides,
+    # with KiCad's help, whether that stops the run.
+    unreadable: list[str] = field(default_factory=list)
+    file_unreadable: bool = False
 
     @property
     def warnings(self) -> list[str]:
@@ -106,8 +122,7 @@ class ConditionSyntaxError(Unsupported):
 
 
 class DruError(ValueError):
-    """The rules file cannot be used. KiCad refuses to run DRC on such a file,
-    and routing without its rules could break them, so the run stops."""
+    """The rules file cannot be used, and the run stops (see the module notes)."""
 
 
 class PositionDependent(Exception):
@@ -120,8 +135,10 @@ class LayerRequired(ValueError):
 
 # ----------------------------------------------------------------- condition compiler
 
-_TOK = re.compile(r"\s*(?:(\|\||&&|==|!=|<=|>=|[()!<>.,])|('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
-                  r"|([-+]?[0-9]*\.?[0-9]+[a-zA-Z]*)|([A-Za-z_][A-Za-z_0-9]*))")
+_TOK = re.compile(r"\s*(?:(\|\||&&|==|!=|<=|>=|[()!<>.,+\-*/])"
+                  r"|('(?:[^'\\]|\\.)*')"
+                  r"|(" + _NUMBER + r")(?:\s*(mm|mil|in|deg)(?![A-Za-z_0-9]))?"
+                  r"|([A-Za-z_][A-Za-z_0-9]*))")
 
 
 def _tokens(s: str):
@@ -130,15 +147,19 @@ def _tokens(s: str):
     while pos < len(s):
         m = _TOK.match(s, pos)
         if not m or m.end() == pos:
-            raise ConditionSyntaxError(f"cannot parse condition near {s[pos:pos + 15]!r}")
+            raise ConditionSyntaxError(f"cannot read the condition near {s[pos:pos + 15]!r}")
         pos = m.end()
-        op, string, num, ident = m.groups()
+        op, string, num, unit, ident = m.groups()
         if op:
             out.append(("op", op))
         elif string:
             out.append(("str", string[1:-1]))
         elif num:
-            out.append(("num", num))
+            if unit in _LENGTH_UNITS:
+                out.append(("num", int(round(float(num) * _LENGTH_UNITS[unit]))))
+            else:                       # deg is a plain number; "bare" has no unit at all
+                f = float(num)
+                out.append(("num" if unit else "bare", int(f) if f.is_integer() else f))
         else:
             out.append(("id", ident))
     return out
@@ -209,7 +230,54 @@ def _func(name: str, args: list):
     raise Unsupported(f"function {name}()")
 
 
+def _num(v):
+    """A value used as a number. Strings (and missing items) count as 0, which
+    is what KiCad does: 'a' + 'b' == 'ab' is false, and a bare string is false."""
+    if isinstance(v, bool):
+        return int(v)
+    return v if isinstance(v, (int, float)) else 0
+
+
+def _truth(v) -> bool:
+    return _num(v) != 0
+
+
+def _div(a, b):
+    a, b = _num(a), _num(b)
+    if b == 0:                          # 1 / 0 == 0 is false in KiCad; nothing else probed
+        return float("nan") if a == 0 else (float("inf") if a > 0 else float("-inf"))
+    return a / b
+
+
+def _tag(f, kind):
+    """Mark a literal or property, for KiCad's compile-time type checks."""
+    f.kind = kind
+    return f
+
+
+_ARITH = {"+": lambda a, b: _num(a) + _num(b), "-": lambda a, b: _num(a) - _num(b),
+          "*": lambda a, b: _num(a) * _num(b), "/": _div}
+_CMP = ("==", "!=", "<", ">", "<=", ">=")
+
+
 class _Parser:
+    """KiCad's condition grammar, as measured with kicad-cli DRC (10.0.8).
+
+    It is not C's. From loosest to tightest:
+
+        &&            a || b && c   is  (a || b) && c
+        ||
+        == != < > <= >=   do not chain: 1 < 2 == 1 is an error
+        !             !x == y  is  (!x) == y,   !0 + 1  is  !(0 + 1)
+        + -
+        * /
+        unary -       - 2 + 3 == 1
+
+    Values: 'strings', numbers with mm / mil / in (lengths, in nm), plain
+    numbers (deg is a plain number), A.Prop, A.func(args), L. A string or a
+    missing item is false and counts as 0 in arithmetic.
+    """
+
     def __init__(self, toks):
         self.t = toks
         self.i = 0
@@ -220,80 +288,109 @@ class _Parser:
     def take(self, kind=None, val=None):
         tk = self.peek()
         if (kind and tk[0] != kind) or (val and tk[1] != val):
-            raise ConditionSyntaxError(f"unexpected token {tk[1]!r}")
+            if tk[0] is None:
+                raise ConditionSyntaxError("condition ends too early")
+            raise ConditionSyntaxError(f"unexpected {tk[1]!r}")
         self.i += 1
         return tk
 
     def parse(self):
-        f = self.or_()
+        f = self.and_()
         if self.i != len(self.t):
-            raise ConditionSyntaxError("trailing tokens in condition")
+            raise ConditionSyntaxError(f"unexpected {self.peek()[1]!r}")
+        return lambda A, B, L, f=f: _truth(f(A, B, L))
+
+    def and_(self):
+        f = self.or_()
+        while self.peek() == ("op", "&&"):
+            self.take()
+            g = self.or_()
+            f = (lambda a, b: lambda *x: _truth(a(*x)) and _truth(b(*x)))(f, g)
         return f
 
     def or_(self):
-        f = self.and_()
+        f = self.cmp()
         while self.peek() == ("op", "||"):
             self.take()
-            g = self.and_()
-            f = (lambda a, b: lambda *x: a(*x) or b(*x))(f, g)
+            g = self.cmp()
+            f = (lambda a, b: lambda *x: _truth(a(*x)) or _truth(b(*x)))(f, g)
         return f
-
-    def and_(self):
-        f = self.not_()
-        while self.peek() == ("op", "&&"):
-            self.take()
-            g = self.not_()
-            f = (lambda a, b: lambda *x: a(*x) and b(*x))(f, g)
-        return f
-
-    def not_(self):
-        if self.peek() == ("op", "!"):
-            self.take()
-            f = self.not_()
-            return lambda *x: not f(*x)
-        return self.cmp()
 
     def cmp(self):
-        left = self.value()
+        left = self.add()
         tk = self.peek()
-        if tk[0] == "op" and tk[1] in ("==", "!=", "<", ">", "<=", ">="):
-            op = self.take()[1]
-            right = self.value()
+        if not (tk[0] == "op" and tk[1] in _CMP):
+            return left
+        op = self.take()[1]
+        right = self.add()
+        nxt = self.peek()
+        if nxt[0] == "op" and nxt[1] in _CMP:
+            raise ConditionSyntaxError(f"comparisons do not chain ({op} then {nxt[1]})")
+        kinds = {getattr(left, "kind", None), getattr(right, "kind", None)}
+        if "bare" in kinds and "text" in kinds:
+            # measured: 'abc' == 0 and A.NetName < 3 are errors, A.NetName > -1 is not
+            raise ConditionSyntaxError(f"compares text with a number without a unit ({op})")
 
-            def ev(A, B, L, left=left, right=right, op=op):
-                lv, rv = left(A, B, L), right(A, B, L)
-                if op in ("==", "!="):
-                    if isinstance(lv, NetclassName) and isinstance(rv, NetclassName):
-                        eq = str(lv) == str(rv)
-                    elif isinstance(lv, NetclassName) and isinstance(rv, str):
-                        eq = lv.matches(rv)
-                    elif isinstance(rv, NetclassName) and isinstance(lv, str):
-                        eq = rv.matches(lv)
-                    elif isinstance(lv, str) and isinstance(rv, str):
-                        eq = wild_eq(rv, lv) or wild_eq(lv, rv)
-                    else:
-                        eq = lv == rv
-                    return eq if op == "==" else not eq
-                return {"<": lv < rv, ">": lv > rv, "<=": lv <= rv, ">=": lv >= rv}[op]
-            return ev
-        return lambda A, B, L, f=left: bool(f(A, B, L))
+        def ev(A, B, L, left=left, right=right, op=op):
+            lv, rv = left(A, B, L), right(A, B, L)
+            if op in ("==", "!="):
+                if isinstance(lv, NetclassName) and isinstance(rv, NetclassName):
+                    eq = str(lv) == str(rv)
+                elif isinstance(lv, NetclassName) and isinstance(rv, str):
+                    eq = lv.matches(rv)
+                elif isinstance(rv, NetclassName) and isinstance(lv, str):
+                    eq = rv.matches(lv)
+                elif isinstance(lv, str) and isinstance(rv, str):
+                    eq = wild_eq(rv, lv) or wild_eq(lv, rv)
+                elif isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
+                    eq = lv == rv
+                else:
+                    eq = False
+                return eq if op == "==" else not eq
+            lv, rv = _num(lv), _num(rv)
+            return {"<": lv < rv, ">": lv > rv, "<=": lv <= rv, ">=": lv >= rv}[op]
+        return ev
+
+    def add(self):
+        f = self.mul()
+        while self.peek()[0] == "op" and self.peek()[1] in ("+", "-"):
+            op = _ARITH[self.take()[1]]
+            g = self.mul()
+            f = (lambda a, b, op: lambda *x: op(a(*x), b(*x)))(f, g, op)
+        return f
+
+    def mul(self):
+        f = self.unary()
+        while self.peek()[0] == "op" and self.peek()[1] in ("*", "/"):
+            op = _ARITH[self.take()[1]]
+            g = self.unary()
+            f = (lambda a, b, op: lambda *x: op(a(*x), b(*x)))(f, g, op)
+        return f
+
+    def unary(self):
+        if self.peek() == ("op", "-"):
+            self.take()
+            f = self.unary()
+            return lambda *x: -_num(f(*x))
+        if self.peek() == ("op", "!"):
+            self.take()
+            f = self.add()                  # ! takes a whole sum: !0 + 1 is !(0 + 1)
+            return lambda *x: int(not _truth(f(*x)))
+        return self.value()
 
     def value(self):
         kind, v = self.peek()
         if (kind, v) == ("op", "("):
             self.take()
-            f = self.or_()
+            f = self.and_()
             self.take("op", ")")
             return f
         if kind == "str":
             self.take()
-            return lambda *x, v=v: v
-        if kind == "num":
+            return _tag(lambda *x, v=v: v, "text")
+        if kind in ("num", "bare"):
             self.take()
-            n = parse_value(v)
-            if n is None:
-                raise Unsupported(f"value {v!r}")
-            return lambda *x, n=n: n
+            return _tag(lambda *x, v=v: v, kind)
         if kind == "id":
             self.take()
             if v in ("A", "B") and self.peek() == ("op", "."):
@@ -307,7 +404,7 @@ class _Parser:
                         k2, a = self.take()
                         if k2 in (None, "op"):
                             raise ConditionSyntaxError(f"unexpected {a!r} in arguments")
-                        if k2 not in ("str", "num"):
+                        if k2 != "str":
                             raise Unsupported(f"argument {a!r}")
                         args.append(a)
                         if self.peek() == ("op", ","):
@@ -319,10 +416,11 @@ class _Parser:
                 if name not in _PROPS:
                     raise Unsupported(f"property {v}.{name}")
                 prop = _PROPS[name]
-                return lambda A, B, L, prop=prop, pick=pick: (prop(pick(A, B))
-                                                             if pick(A, B) is not None else None)
+                return _tag(lambda A, B, L, prop=prop, pick=pick: (prop(pick(A, B))
+                                                                  if pick(A, B) is not None else None),
+                            "text")                 # every supported property is text
             if v == "L":
-                return lambda A, B, L: L or ""
+                return _tag(lambda A, B, L: L or "", "text")
             raise Unsupported(f"identifier {v!r}")
         if kind is None:
             raise ConditionSyntaxError("condition ends too early")
@@ -335,12 +433,52 @@ def compile_condition(text: str):
 
 # ----------------------------------------------------------------- file parser
 
-def load_dru(pcb_path: str) -> DruResult:
+def load_dru(pcb_path: str, checker="kicad") -> DruResult:
+    """Read the board's rules file, if any, and check it with KiCad.
+
+    ``checker(pcb_path, text) -> bool`` says whether KiCad accepts the file
+    (default: ``kicad_cli.rules_accepted``); it may raise KicadCliError when
+    it cannot tell. ``checker=None`` skips the check: unreadable parts are then
+    only listed in ``unreadable``, and their rules skipped.
+    """
     p = os.path.splitext(pcb_path)[0] + ".kicad_dru"
     if not os.path.exists(p):
         return DruResult()
     with open(p, encoding="utf-8") as f:
-        return parse_dru(f.read())
+        text = f.read()
+    res = parse_dru(text)
+    if checker is None:
+        return res
+    from .. import kicad_cli
+    if checker == "kicad":
+        checker = kicad_cli.rules_accepted
+    name = os.path.basename(p)
+    found = "; ".join(res.unreadable[:3]) + ("; ..." if len(res.unreadable) > 3 else "")
+    try:
+        accepted = checker(pcb_path, text)
+        why = ""
+    except kicad_cli.KicadCliError as e:
+        accepted, why = None, str(e)
+    if accepted is False:
+        hint = (f"The router's parser found: {found}." if found else
+                "The router's parser found nothing wrong; in KiCad, Board Setup > Custom Rules > "
+                "Check Rule Syntax shows the error.")
+        raise DruError(f"KiCad rejects {name}. With such a file, kicad-cli's DRC ignores every rule "
+                       f"in it without saying so, and the PCB editor reports the error. Fix the "
+                       f"file first. {hint}")
+    if accepted is None:
+        if res.unreadable:
+            raise DruError(f"the router cannot read part of {name} ({found}), and could not ask "
+                           f"KiCad whether the file is valid ({why}). Set KICAD_CLI, or fix the file.")
+        res.messages.append(("warning", f"could not check {name} with KiCad ({why}); "
+                                        "KiCad ignores every rule of a file it rejects"))
+        return res
+    if res.file_unreadable:
+        raise DruError(f"KiCad accepts {name}, but the router cannot read it at all ({found}).")
+    for u in res.unreadable:
+        res.messages.append(("warning", f"{u}: KiCad accepts this, but the router cannot read it "
+                                        "and skips the rule"))
+    return res
 
 
 def strip_comments(text: str) -> str:
@@ -349,16 +487,29 @@ def strip_comments(text: str) -> str:
     return "\n".join("" if ln.lstrip().startswith("#") else ln for ln in text.split("\n"))
 
 
+def _constraint_value(c: Node, key: str):
+    """(text, nm) of a constraint's min/opt/max. KiCad also accepts the unit
+    as a separate atom: (min 0.5 mm)."""
+    n = c.get(key)
+    if n is None:
+        return None, None
+    text = " ".join(str(a) for a in n.atoms())
+    return text, parse_value(text)
+
+
 def parse_dru(text: str) -> DruResult:
-    """Parse a rules file. Raises DruError if the file or a rule's condition
-    does not parse; rules or constraints that parse but are not supported are
-    skipped with a warning."""
+    """Parse a rules file. Never raises for the file's content: what cannot be
+    read is listed in ``unreadable`` (see load_dru), what is not supported
+    becomes a warning, and in both cases the rule is skipped."""
     res = DruResult()
     try:
         root = parse("(dru " + strip_comments(text) + "\n)")
     except SExprError as e:
-        raise DruError(f".kicad_dru does not parse ({e}); KiCad will not run DRC on it either. "
-                       "Fix the rules file first.") from None
+        res.unreadable.append(f"the file does not parse ({e})")
+        res.file_unreadable = True
+        return res
+    if root.get("version") is None:
+        res.unreadable.append("no (version 1) line")
     for i, r in enumerate(root.nodes("rule")):
         name = r.atoms()[0] if r.atoms() else f"rule {i + 1}"
         layer = r.value("layer")
@@ -368,14 +519,14 @@ def parse_dru(text: str) -> DruResult:
             try:
                 cond = compile_condition(cond_text)
             except ConditionSyntaxError as e:
-                raise DruError(f"rule {name!r}: condition does not parse ({e}): {cond_text.strip()}; "
-                               "KiCad will not run DRC on this file either. Fix the rules file "
-                               "first.") from None
+                res.unreadable.append(f"rule {name!r}: condition {cond_text.strip()!r}: {e}")
+                continue
             except Unsupported as e:
                 res.messages.append(("warning", f"rule {name!r} skipped: condition uses {e} "
                                                 f"(not supported): {cond_text.strip()}"))
                 continue
         cons = []
+        bad_value = False
         for c in r.nodes("constraint"):
             kind = str(c.atoms()[0]) if c.atoms() else ""
             if kind in NOT_ROUTING:
@@ -390,13 +541,17 @@ def parse_dru(text: str) -> DruResult:
                 continue
             vals = {}
             for k in ("min", "opt", "max"):
-                v = c.value(k)
-                if v is not None:
-                    pv = parse_value(v)
-                    if pv is None:
-                        res.messages.append(("warning", f"rule {name!r}: {kind} {k} value {v!r} not understood"))
-                    vals[k] = pv
+                vt, pv = _constraint_value(c, k)
+                if vt is None:
+                    continue
+                if pv is None:
+                    res.unreadable.append(f"rule {name!r}: {kind} {k} {vt!r} has no unit "
+                                          "KiCad accepts (mm, mil or in)")
+                    bad_value = True
+                vals[k] = pv
             cons.append(Constraint(kind, **vals))
+        if bad_value:
+            continue
         for c in r.nodes():
             if c.head not in ("constraint", "condition", "layer", "severity"):
                 res.messages.append(("warning", f"rule {name!r}: clause ({c.head} ...) is not supported"))

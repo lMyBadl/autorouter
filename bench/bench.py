@@ -28,10 +28,11 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from autorouter import kicad_cli                                  # noqa: E402
-from autorouter.io.kicad_dru import load_dru                       # noqa: E402
+from autorouter.io.kicad_dru import DruError, load_dru             # noqa: E402
 from autorouter.io.kicad_pcb import add_routing, read_board, strip_routing  # noqa: E402
 from autorouter.io.kicad_pro import load_project                   # noqa: E402
-from autorouter.metrics import feasibility_bound, via_stats, wirelength, demand_nets  # noqa: E402
+from autorouter.metrics import (demand_nets, feasibility_bound, flashing_cost, via_stats,  # noqa: E402
+                                wirelength)
 from autorouter.rules import Rules                                 # noqa: E402
 
 BOARDS = os.path.join(HERE, "boards")
@@ -105,13 +106,29 @@ def cached_drc(pcb: str) -> dict:
     return rep
 
 
+def item_key(i: dict) -> tuple:
+    """A DRC report item: uuid and position. Uuids alone are not unique: the
+    Feather's J1 has 16 pairs of pads that share one (an oval and a rect pad,
+    1.27 mm apart), and KiCad reports each at its own position."""
+    p = i.get("pos") or {}
+    return (i.get("uuid", ""), p.get("x"), p.get("y"))
+
+
 def vkey(v: dict) -> tuple:
-    return (v["type"], tuple(sorted(i.get("uuid", "") for i in v.get("items", []))))
+    return (v["type"], tuple(sorted(item_key(i) for i in v.get("items", []))))
 
 
 def diff_drc(base: dict, routed: dict, allowlist: set[str]) -> dict:
-    bk = {vkey(v) for v in base["violations"]}
-    new = [v for v in routed["violations"] if vkey(v) not in bk]
+    """New violations: routed minus base, counted as multisets, so a second
+    violation between items KiCad cannot tell apart still counts."""
+    left = _count(vkey(v) for v in base["violations"])
+    new = []
+    for v in routed["violations"]:
+        k = vkey(v)
+        if left.get(k, 0) > 0:
+            left[k] -= 1
+        else:
+            new.append(v)
     errors = [v for v in new if v["severity"] == "error"]
     warns = [v for v in new if v["severity"] != "error"]
     allowed = [v for v in warns if v["type"] in allowlist]
@@ -129,6 +146,31 @@ def _count(it):
     for x in it:
         out[x] = out.get(x, 0) + 1
     return out
+
+
+def item_index(board) -> dict:
+    """uuid -> [(position in nm, net)] for pads, tracks and vias."""
+    out: dict = {}
+    for x in [*board.pads, *board.vias]:
+        out.setdefault(x.uuid, []).append((x.pos, x.net))
+    for t in board.tracks:
+        out.setdefault(t.uuid, []).append((t.start, t.net))
+    return out
+
+
+def item_nets(index: dict, i: dict) -> set:
+    """Nets a DRC report item may be: by uuid, and by position when items
+    share a uuid (all nets at the nearest position, if still ambiguous)."""
+    cands = index.get(i.get("uuid"), [])
+    if len(cands) <= 1:
+        return {n for _, n in cands}
+    p = i.get("pos") or {}
+    if p.get("x") is None:
+        return {n for _, n in cands}
+    q = (p["x"] * 1e6, p["y"] * 1e6)
+    d = [((c[0] - q[0]) ** 2 + (c[1] - q[1]) ** 2) ** 0.5 for c, _ in cands]
+    m = min(d)
+    return {n for (_, n), dd in zip(cands, d) if dd <= m + 1_000}
 
 
 # ----------------------------------------------------------------- engines
@@ -183,8 +225,8 @@ def bench_board(name: str, engines: list[str], cfg, pool) -> list[dict]:
         rep = fut.result()
         d = diff_drc(base, rep, allow)
         rboard, _ = read_board(text, p)
-        uuid_net = {x.uuid: x.net for x in [*rboard.pads, *rboard.tracks, *rboard.vias]}
-        incomplete = {uuid_net.get(i.get("uuid")) for u in rep["unconnected_items"] for i in u["items"]}
+        index = item_index(rboard)
+        incomplete = {n for u in rep["unconnected_items"] for i in u["items"] for n in item_nets(index, i)}
         nets = [n for n in demand_nets(rboard, rules, skip) if n not in incomplete]
         wl = wirelength(rboard, nets)
         w = feas.worst
@@ -195,6 +237,7 @@ def bench_board(name: str, engines: list[str], cfg, pool) -> list[dict]:
             "completion": round(completion, 4), **d,
             "pass": d["new_errors"] == 0 and d["new_warnings"] == 0,
             "vias": via_stats(rboard),
+            "flashing": flashing_cost(rboard),
             "wirelength_ratio": round(wl.ratio, 3) if wl.total_reference else None,
             "wirelength_nets": len(wl.per_net),
             "worst_wirelength": [(n, round(r / 1e6, 2), round(f / 1e6, 2)) for n, r, f in wl.worst(10)],
@@ -228,7 +271,12 @@ def write_report(rows: list[dict]):
             f"{r['wirelength_ratio'] if r['wirelength_ratio'] is not None else '-'} "
             f"({r['wirelength_nets']} nets) | {fe['worst_ratio']} ({fe['worst_cut']}) | "
             f"{fe['overflow_cuts']}/{fe['cuts']} | {'yes' if r['pass'] else 'NO'} |")
-    notes = ["", "Plane layers excluded from cut capacity: " + "; ".join(
+    flash = [f"{r['board']}: {r['flashing']['unflashed']}/{r['flashing']['conditional']} without copper; "
+             f"blanket rule +{r['flashing']['blanket_mm2']} mm², pour rule +{r['flashing']['pour_mm2']} mm²"
+             for r in rows if r["engine"] == "original" and r["flashing"]["conditional"]]
+    notes = ["", "Remove-unused-layers pads and vias, (item, layer) pairs (docs/design.md, Flashing): "
+             + ("; ".join(flash) or "none on these boards"),
+             "", "Plane layers excluded from cut capacity: " + "; ".join(
         f"{r['board']}: {', '.join(r['feasibility']['plane_layers']) or 'none'}"
         for r in rows if r["engine"] == rows[0]["engine"])]
     with open(os.path.join(OUT, "results.md"), "w", encoding="utf-8") as f:
@@ -246,19 +294,36 @@ def main(argv=None):
     ap.add_argument("--engines", default="original,roundtrip")
     ap.add_argument("--boards", default="")
     a = ap.parse_args(argv)
+    # The report has characters (→, ²) a Windows console's code page may lack;
+    # results.md is UTF-8 either way, the console copy just shows "?" for them.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     cfg = load_config()
     boards = [b for b in (a.boards.split(",") if a.boards else cfg["bench"]["boards"]) if b]
-    if a.cmd == "prepare":
-        prepare(cfg, boards)
-        return 0
+    try:
+        if a.cmd == "prepare":
+            prepare(cfg, boards)
+            return 0
+    except kicad_cli.KicadCliError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     engines = [e for e in a.engines.split(",") if e]
-    rows = []
+    rows, failed = [], []
     with cf.ThreadPoolExecutor(max_workers=cfg["bench"].get("parallel_drc", 3)) as pool:
         for b in boards:
             t = time.time()
-            rows.extend(bench_board(b, engines, cfg, pool))
+            try:
+                rows.extend(bench_board(b, engines, cfg, pool))
+            except (DruError, kicad_cli.KicadCliError) as e:
+                print(f"error: {b}: {e}", file=sys.stderr, flush=True)
+                failed.append(b)
+                continue
             print(f"{b}: {time.time() - t:.1f}s", flush=True)
-    write_report(rows)
+    if rows:
+        write_report(rows)
+    if failed:
+        print(f"not benched: {', '.join(failed)}", file=sys.stderr)
+        return 2
     return 0
 
 

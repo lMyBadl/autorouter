@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from .geometry import (Capsule, RPoly, chain_segments_ex, line_intervals_in_polys, mst_length,
-                       oct_dist, poly_area)
+                       oct_dist, point_in_poly, poly_area)
 from .model import Board, Track
 from .rules import Rules
 
@@ -370,3 +370,70 @@ def via_stats(board: Board) -> dict:
         per[v.net or ""] = per.get(v.net or "", 0) + 1
     return {"total": len(board.vias), "max_per_net": max(per.values(), default=0),
             "nets_with_vias": len(per)}
+
+
+# ----------------------------------------------------------------- flashing (M2 design input)
+
+def _prim_area(q) -> float:
+    if isinstance(q, Capsule):
+        return math.pi * q.r * q.r + 2 * q.r * math.dist(q.a, q.b)
+    pts = list(q.pts)
+    per = sum(math.dist(a, b) for a, b in zip(pts, pts[1:] + pts[:1]))
+    return abs(poly_area(pts)) + per * q.r + math.pi * q.r * q.r
+
+
+def flashing_cost(board: Board) -> dict:
+    """What "remove unused layers" pads and vias save, and what M2's rules
+    for them would give back. See docs/design.md, "Flashing".
+
+    Per (pad or via, span layer) pair where the item has copper only if
+    something connects there (``conditional``): how many have no copper now
+    (``unflashed``), and the copper area those pairs would add (mm², pad or via
+    minus its hole) under two rules for routing other nets past them:
+    ``blanket``: full copper on every layer where its net could connect (the
+    review-2 proposal: every unflashed pair, for a routable net); ``pour``:
+    full copper only where a same-net pour on that layer covers it (the rule
+    adopted; the rest is tracked exactly while routing).
+    """
+    pours = [z for z in board.zones if z.is_pour and z.net]
+    out = {"conditional": 0, "unflashed": 0, "blanket": 0, "blanket_mm2": 0.0,
+           "pour": 0, "pour_mm2": 0.0}
+
+    def covered(net, ln, pos):
+        return any(z.net == net and ln in z.layers and any(point_in_poly(pos, o) for o in z.outlines)
+                   for z in pours)
+
+    def add(net, ln, pos, now, area):
+        out["conditional"] += 1
+        if now:
+            return
+        out["unflashed"] += 1
+        if net:
+            out["blanket"] += 1
+            out["blanket_mm2"] += area / 1e12
+            if covered(net, ln, pos):
+                out["pour"] += 1
+                out["pour_mm2"] += area / 1e12
+
+    for v in board.vias:
+        if not v.remove_unused_layers or v.start_end_only:
+            continue                            # copper everywhere, or fixed to the end layers
+        sp = board.span(*v.layers)
+        for ln in sp:
+            if v.keep_end_layers and ln in (sp[0], sp[-1]):
+                continue
+            now = v.flashed is None or ln in v.flashed
+            add(v.net, ln, v.pos, now, math.pi / 4 * (v.size_on(ln) ** 2 - v.drill ** 2))
+    for p in board.pads:
+        if p.kind != "thru_hole" or not p.remove_unused_layers:
+            continue
+        hole = p.hole_shape()
+        hole_a = _prim_area(hole) if hole is not None else 0.0
+        for ln in p.span_layers:
+            if p.keep_end_layers and ln in ("F.Cu", "B.Cu"):
+                continue
+            area = sum(_prim_area(q) for q in p.shapes.get(ln, ())) - hole_a
+            add(p.net, ln, p.pos, ln in p.layers, max(area, 0.0))
+    out["blanket_mm2"] = round(out["blanket_mm2"], 2)
+    out["pour_mm2"] = round(out["pour_mm2"], 2)
+    return out

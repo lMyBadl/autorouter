@@ -7,21 +7,13 @@ clearances and effective netclass names must match what KiCad computes.
 Boards: the bench boards plus tests/fixtures/synthetic (built by
 tests/fixtures/make_synthetic.py), which covers what the demos do not.
 
-pcbnew.LoadBoard (KiCad 10.0.8) often blocks, using no CPU, on the Feather
-demo (8 layers, 263 teardrop zones); the low-level file reader
-(PCB_IO_KICAD_SEXPR) reads it in about a second, so the wait is in
-LoadBoard's project / DRC setup. It blocked every time with the teardrops in
-our tries, and without them sometimes, so the Feather is left out here
-(PCBNEW_SKIP) and can be run by hand with AUTOROUTER_CROSSCHECK_ONLY=feather
-(through a copy without teardrop zones, loaded by both sides). Teardrop
-reading has its own tests in test_kicad_pcb; the bench covers the Feather
-with kicad-cli.
+pcbnew is imported through tests/kicad_python.py, which keeps LoadBoard from
+blocking on a hidden message box (the Feather demo's missing font did that).
 """
 
 import math
 import os
 import unittest
-import warnings
 
 import numpy as np
 
@@ -33,19 +25,15 @@ from autorouter.io.kicad_pro import load_project
 from autorouter.rules import Rules
 
 try:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        import pcbnew  # type: ignore
+    from tests.kicad_python import import_pcbnew
+    pcbnew = import_pcbnew()
 except ImportError:  # pragma: no cover
     pcbnew = None
 
 TOL = 2_000      # nm; KiCad arc approximation (max error 1 µm requested below) + rounding
 SYNTHETIC = os.path.join(ROOT, "tests", "fixtures", "synthetic", "synthetic.kicad_pcb")
-PCBNEW_SKIP = {"feather"}        # pcbnew.LoadBoard blocks on it (see above)
-ONLY = os.environ.get("AUTOROUTER_CROSSCHECK_ONLY")
 BOARDS = {name: board_path(name) for name in TARGETS}
 BOARDS["synthetic"] = SYNTHETIC
-BOARDS = {n: p for n, p in BOARDS.items() if (n == ONLY if ONLY else n not in PCBNEW_SKIP)}
 
 
 def _poly_set(item, layer_id):
@@ -138,35 +126,6 @@ def _outward_slack(p, b):
     return 3 * b.max_error + 10 if p.shape_name == "custom" else 0
 
 
-def _without_teardrops(path, workdir):
-    """The board itself, or a copy (with its project and rules files) whose
-    teardrop zones are removed, for pcbnew.LoadBoard's sake (see the module
-    docstring)."""
-    import shutil
-    from autorouter.io.kicad_pcb import splice
-    from autorouter.io.sexpr import parse
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
-    if "(teardrop" not in text:
-        return path
-    root = parse(text)
-    td = [z for z in root.nodes("zone")
-          if z.get("attr") is not None and z.get("attr").get("teardrop") is not None]
-    if not td:
-        return path
-    stem = os.path.splitext(os.path.basename(path))[0]
-    d = os.path.join(workdir, stem)
-    os.makedirs(d, exist_ok=True)
-    for ext in (".kicad_pro", ".kicad_dru"):
-        src = os.path.splitext(path)[0] + ext
-        if os.path.exists(src):
-            shutil.copy(src, d)
-    out = os.path.join(d, stem + ".kicad_pcb")
-    with open(out, "w", encoding="utf-8", newline="") as f:
-        f.write(splice(text, root, td, []))
-    return out
-
-
 @unittest.skipIf(pcbnew is None, "pcbnew not importable (run with KiCad's Python)")
 @unittest.skipUnless(os.path.exists(board_path("ecc83_pp")), "run `bench.py prepare` first")
 @unittest.skipUnless(os.path.exists(SYNTHETIC), "run tests/fixtures/make_synthetic.py first")
@@ -174,18 +133,14 @@ def _without_teardrops(path, workdir):
 class PcbnewCrossCheck(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import tempfile
-        cls._tmp = tempfile.TemporaryDirectory()
         cls.loaded = {}
         for name, path in BOARDS.items():
-            path = _without_teardrops(path, cls._tmp.name)
             b = load_board(path)
             cls.loaded[name] = (b, Rules(b, load_project(path), load_dru(path)), pcbnew.LoadBoard(path))
 
     @classmethod
     def tearDownClass(cls):
         cls.loaded = {}
-        cls._tmp.cleanup()
 
     def _pairs(self, name):
         """(our pad, KiCad's pad) by footprint reference, number and uuid. Pads
@@ -469,3 +424,21 @@ class SlowFlashingCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(pcbnew is None, "pcbnew not importable (run with KiCad's Python)")
+@unittest.skipUnless(os.environ.get("AUTOROUTER_SLOW"), "set AUTOROUTER_SLOW=1 (rebuilds the synthetic board)")
+class SyntheticReproducible(unittest.TestCase):
+    def test_rebuild_matches_the_committed_board(self):
+        """make_synthetic.py derives uuids from the items, so a rebuild is
+        byte-identical to the committed fixture."""
+        import subprocess
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run([sys.executable, os.path.join(ROOT, "tests", "fixtures", "make_synthetic.py"), d],
+                           check=True, capture_output=True)
+            with open(os.path.join(d, "synthetic.kicad_pcb"), "rb") as f:
+                fresh = f.read()
+        with open(SYNTHETIC, "rb") as f:
+            self.assertEqual(fresh, f.read())

@@ -86,3 +86,68 @@ def drc(pcb_path: str, out_json: str, refill_zones: bool = True, save_board: boo
     _run(args, ok_codes=(0, 5), timeout=timeout)
     with open(out_json, encoding="utf-8") as f:
         return json.load(f)
+
+
+# ----------------------------------------------------------------- does KiCad accept a rules file?
+
+PROBE_NAME = "__autorouter_rules_probe__"
+_accepted_cache: dict[str, bool] = {}
+
+
+def _layers_node_text(pcb_text: str) -> str:
+    """The board's top-level ``(layers ...)`` node, as text (layer names,
+    including user-renamed ones, are what a rules file's ``(layer ...)``
+    clauses are checked against)."""
+    from .io.sexpr import _TOKEN
+    depth, start = 0, None
+    for m in _TOKEN.finditer(pcb_text):
+        tok = m.group()
+        if tok == "(":
+            depth += 1
+            if depth == 2 and start is None and pcb_text.startswith("(layers", m.start()):
+                start = m.start()
+        elif tok == ")":
+            depth -= 1
+            if start is not None and depth == 1:
+                return pcb_text[start:m.end()]
+    raise KicadCliError("board has no (layers ...) section")
+
+
+def rules_accepted(pcb_path: str, dru_text: str, timeout: Optional[float] = 120) -> bool:
+    """Whether KiCad accepts this rules file for this board.
+
+    Measured with KiCad 10.0.8: when a rules file has any error (syntax, an
+    unknown property, function, constraint, clause, unit or layer name...),
+    ``kicad-cli pcb drc`` ignores every rule in it, prints nothing and exits
+    as usual; the PCB editor reports the error instead. So we ask kicad-cli
+    directly: a one-track board with this board's layer table, the rules file
+    plus a last rule that must fire on that track. The rule fires exactly
+    when KiCad loaded the file.
+
+    Raises KicadCliError if kicad-cli is not available or fails.
+    """
+    import hashlib
+    import tempfile
+    with open(pcb_path, encoding="utf-8") as f:
+        layers = _layers_node_text(f.read())
+    key = hashlib.sha256((layers + "\0" + dru_text).encode("utf-8")).hexdigest()
+    if key in _accepted_cache:
+        return _accepted_cache[key]
+    board = ("(kicad_pcb (version 20260206) (generator \"autorouter\")\n" + layers + "\n"
+             f"(segment (start 0 0) (end 1 0) (width 0.1) (layer \"F.Cu\") (net \"{PROBE_NAME}\")"
+             " (uuid \"00000000-0000-0000-0000-000000000001\"))\n)\n")
+    sentinel = (f"\n(rule \"{PROBE_NAME}\" (constraint track_width (min 10mm)) "
+                f"(condition \"A.NetName == '{PROBE_NAME}'\"))\n")
+    with tempfile.TemporaryDirectory(prefix="autorouter-rules-") as tmp:
+        stem = os.path.join(tmp, "probe")
+        with open(stem + ".kicad_pcb", "w", encoding="utf-8", newline="\n") as f:
+            f.write(board)
+        with open(stem + ".kicad_pro", "w", encoding="utf-8", newline="\n") as f:
+            f.write("{}\n")
+        with open(stem + ".kicad_dru", "w", encoding="utf-8", newline="\n") as f:
+            f.write(dru_text + sentinel)
+        rep = drc(stem + ".kicad_pcb", stem + ".json", refill_zones=False, timeout=timeout)
+    ok = any(v.get("type") == "track_width" and PROBE_NAME in v.get("description", "")
+             for v in rep.get("violations", []))
+    _accepted_cache[key] = ok
+    return ok

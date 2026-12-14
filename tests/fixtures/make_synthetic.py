@@ -13,6 +13,11 @@ the netclasses.
 
 KiCad saves the board, so the file is in KiCad's own format. The tests compare
 our reader with pcbnew on this file.
+
+Rebuilding is reproducible: KiCad gives every item a new random uuid, so the
+build replaces each with one derived from what the item is, and sorts items by
+it (stable_uuids). Two builds are byte-identical, and a change to the fixture
+shows up in the diff as just that change.
 """
 
 import json
@@ -22,7 +27,9 @@ import sys
 import warnings
 
 warnings.simplefilter("ignore")
-import pcbnew  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from tests.kicad_python import import_pcbnew  # noqa: E402
+pcbnew = import_pcbnew()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "synthetic")
@@ -477,7 +484,87 @@ PROJECT = {
 }
 
 
+_UUID = __import__("re").compile(r'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"')
+_VOLATILE = {"uuid", "filled_polygon", "fill", "render_cache", "zone_layer_connections"}
+
+
+def stable_uuids(text: str) -> str:
+    """Give every item a uuid derived from what it is, so rebuilding the board
+    changes only what changed (KiCad makes new random uuids on every build).
+
+    An item's identity: its parent's, its kind, and for a footprint its
+    reference, for a pad its number, for a property its name, else its content
+    without volatile parts (uuids, zone fills, render caches); plus a count
+    among siblings with the same identity. Every occurrence of an old uuid in
+    the file is replaced, so references (group members) stay consistent."""
+    import hashlib
+    import uuid as uuidlib
+    from autorouter.io.sexpr import Node, dumps, parse
+    ns = uuidlib.UUID("6f1c2f9e-6d2a-4f1e-9d7b-3a0c8e5b2a10")
+    mapping: dict = {}
+
+    def content(n):
+        return Node([c for c in n if not (isinstance(c, Node) and (c.head in _VOLATILE or c.get("uuid") is not None))])
+
+    def ident(n):
+        if n.head == "footprint":
+            ref = next((str(p.atoms()[1]) for p in n.nodes("property") if p.atoms()[:1] == ["Reference"]), "")
+            return f"footprint:{n.atoms()[0] if n.atoms() else ''}:{ref}"
+        if n.head == "pad":
+            return f"pad:{n.atoms()[0] if n.atoms() else ''}"
+        if n.head == "property":
+            return f"property:{n.atoms()[0] if n.atoms() else ''}"
+        return n.head + ":" + hashlib.sha1(dumps(content(n)).encode("utf-8")).hexdigest()[:16]
+
+    def walk(n, parent_key):
+        seen: dict = {}
+        for c in n.nodes():
+            u = c.get("uuid")
+            key = parent_key
+            if u is not None and u.atoms():
+                base = parent_key + "/" + ident(c)
+                k = seen.get(base, 0)
+                seen[base] = k + 1
+                key = f"{base}#{k}"
+                mapping.setdefault(str(u.atoms()[0]), str(uuidlib.uuid5(ns, key)))
+            walk(c, key)
+
+    walk(parse(text), "")
+    return _sorted_items(_UUID.sub(lambda m: '"' + mapping.get(m.group(1), m.group(1)) + '"', text))
+
+
+def _sorted_items(text: str) -> str:
+    """Each run of top-level items of one kind (KiCad writes all footprints,
+    then all drawings, then tracks and vias mixed, ...), sorted by uuid: KiCad
+    keeps the build order, which follows the random uuids it made."""
+    from autorouter.io.sexpr import parse
+    kids = list(parse(text).nodes())
+
+    def kind(n):
+        h = n.head
+        return "track" if h in ("segment", "arc", "via") else "drawing" if h.startswith("gr_") else h
+
+    out, pos, i = [], 0, 0
+    while i < len(kids):
+        j = i
+        while j < len(kids) and kind(kids[j]) == kind(kids[i]):
+            j += 1
+        run = kids[i:j]
+        key = lambda n: str(n.value("uuid", "")) if n.get("uuid") is not None else ""
+        if len(run) > 1 and all(key(n) for n in run):
+            seps = [text[pos:run[0].span[0]]] + [text[a.span[1]:b.span[0]] for a, b in zip(run, run[1:])]
+            for sep, n in zip(seps, sorted(run, key=key)):
+                out.append(sep + text[n.span[0]:n.span[1]])
+            pos = run[-1].span[1]
+        i = j
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def main():
+    global OUT
+    if len(sys.argv) > 1:                            # another folder (to check reproducibility)
+        OUT = os.path.abspath(sys.argv[1])
     os.makedirs(OUT, exist_ok=True)
     pro = os.path.join(OUT, "synthetic.kicad_pro")
     with open(pro, "w", encoding="utf-8") as f:
@@ -493,6 +580,10 @@ def main():
     from autorouter.kicad_cli import drc
     report = drc(path, os.path.join(OUT, "drc.json"), refill_zones=True, save_board=True)
     os.remove(os.path.join(OUT, "drc.json"))
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(stable_uuids(text))
     print("wrote", path, "-", len(report.get("violations", [])), "DRC violations (expected: it is a parser fixture)")
 
 

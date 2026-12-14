@@ -207,15 +207,17 @@ class Rules:
     # ------------------------------------------------------------ custom rules
 
     def custom(self, kind: str, A: ItemView, B: Optional[ItemView] = None,
-               layer: Optional[str] = None) -> Optional[Constraint]:
+               layer: Optional[str] = None, any_layer: bool = False) -> Optional[Constraint]:
         """Last matching custom-rule constraint of this kind, or None.
 
-        Raises LayerRequired if a layer-scoped rule of this kind exists and no
-        layer was given.
+        With any_layer, a rule's layer scope is ignored, as KiCad does for the
+        constraints it checks without a layer: hole_size, hole_to_hole and
+        edge_clearance (probed). Otherwise raises LayerRequired if a
+        layer-scoped rule of this kind exists and no layer was given.
         """
         found = None
         for rule, con in self._rules_by_kind.get(kind, ()):
-            if not rule.applies_to_layer(layer):
+            if not any_layer and not rule.applies_to_layer(layer):
                 continue
             if rule.condition is None:
                 found = con
@@ -281,14 +283,34 @@ class Rules:
             return c.min                  # KiCad lets a custom rule go below the board minimum
         return max(self.own_clearance(a, layer), self.own_clearance(b, layer))
 
+    @staticmethod
+    def has_copper(item) -> bool:
+        """False only for a bare NPTH hole: a pad with no copper on any layer."""
+        return not isinstance(item, Pad) or bool(item.shapes)
+
     def hole_clearance(self, copper, hole_owner, layer: str) -> int:
-        """Copper to another item's drilled hole. Only the hole owner's
-        override counts (floored at the board minimum hole clearance); else the
-        last matching custom rule, which may go below the board minimum; else
-        the board minimum. Netclasses play no part (probed)."""
-        o = self.clearance_override(hole_owner)
-        if o is not None:
-            return max(o, self.br.min_hole_clearance)
+        """Copper to another item's drilled hole, on one layer.
+
+        Overrides first: the hole owner's, and the copper item's unless the
+        hole owner has no copper at all (a bare NPTH hole). KiCad applies an
+        item's override only against a copper item, so an SMD pad's override
+        counts against a via's hole, even on a layer where the via has no
+        copper, but not against a bare NPTH hole (probed). The larger override
+        wins, floored at the board minimum hole clearance. Else the last
+        matching custom rule on this layer, which may go below the board
+        minimum; else the board minimum. Netclasses play no part (probed).
+
+        KiCad 10.0.8 never checks the hole of an NPTH pad that has a copper
+        ring against copper on inner layers, where the ring is absent, and on
+        outer layers the ring's own clearance governs (probed). The value
+        returned for such a hole is what the rule above gives: the router keeps
+        that clearance anyway, since the hole is real."""
+        overrides = [self.clearance_override(hole_owner)]
+        if self.has_copper(hole_owner):
+            overrides.append(self.clearance_override(copper))
+        overrides = [o for o in overrides if o is not None]
+        if overrides:
+            return max(max(overrides), self.br.min_hole_clearance)
         c = self.custom("hole_clearance", self.view(copper, layer), self.view(hole_owner, layer), layer)
         if c is not None and c.min is not None:
             return c.min
@@ -305,16 +327,25 @@ class Rules:
             best = v if best is None else max(best, v)
         return board_min if best is None else best
 
+    def _rule_any_layer(self, kind: str, A: ItemView, B: Optional[ItemView], board_min: int) -> int:
+        """The last matching custom rule's min, whatever layer the rule is
+        limited to (it may be below the board minimum), else the board minimum."""
+        c = self.custom(kind, A, B, None, any_layer=True)
+        return c.min if c is not None and c.min is not None else board_min
+
     def hole_to_hole(self, a, b) -> int:
-        layers = sorted(set(self.item_layers(a)) & set(self.item_layers(b))) or self.item_layers(a)
-        return self._rule_or_board("hole_to_hole", self.view(a), self.view(b), layers,
-                                   self.br.min_hole_to_hole)
+        """Drill to drill. KiCad checks it without a layer: the last matching
+        rule wins whatever layer it names (probed)."""
+        return self._rule_any_layer("hole_to_hole", self.view(a), self.view(b),
+                                    self.br.min_hole_to_hole)
 
     def edge_clearance(self, item, layer: Optional[str] = None) -> int:
-        """Copper to board edge. Pad and footprint overrides do not apply (probed)."""
-        layers = [layer] if layer is not None else self.item_layers(item)
-        return self._rule_or_board("edge_clearance", self.view(item, layer), None, layers,
-                                   self.br.min_copper_edge_clearance)
+        """Copper to board edge. KiCad checks it without a layer: the last
+        matching rule wins whatever layer it names, so a rule limited to inner
+        layers also applies to an F.Cu track (probed); `layer` is accepted and
+        ignored. Pad and footprint overrides do not apply (probed)."""
+        return self._rule_any_layer("edge_clearance", self.view(item), None,
+                                    self.br.min_copper_edge_clearance)
 
     def min_clearance_any(self) -> int:
         """Smallest clearance any pair of items could legally have on this board:
@@ -358,23 +389,60 @@ class Rules:
         """Narrowest width DRC accepts for this net on any copper layer."""
         return min(self.min_track_width(net, ln) for ln in self.board.copper_names)
 
+    def _via_limits(self, kind: str, net: Optional[str], board_min: int):
+        """(min, max, opt) of a new through via's diameter or drill, from the
+        last matching rule, picked as KiCad 10.0.8's DRC picks it (probed):
+        for the drill (hole_size), whatever layer the rule names; for the
+        diameter of a via with one size on all layers, among the rules that
+        apply on F.Cu only, so a rule limited to inner layers or B.Cu never
+        applies. The min is the rule's, even below the board minimum, else the
+        board minimum (also when the rule sets only a max, probed); max and opt
+        come from the rule only (None if it sets none)."""
+        if kind == "via_diameter":
+            c = self.custom(kind, self.via_view(net, "F.Cu"), None, "F.Cu")
+        else:
+            c = self.custom(kind, self.via_view(net, None), None, None, any_layer=True)
+        lo = c.min if c is not None and c.min is not None else board_min
+        return lo, (c.max if c is not None else None), (c.opt if c is not None else None)
+
+    def min_via_diameter(self, net: Optional[str]) -> int:
+        """Smallest through-via diameter DRC accepts for this net."""
+        return self._via_limits("via_diameter", net, self.br.min_via_diameter)[0]
+
+    def max_via_diameter(self, net: Optional[str]) -> Optional[int]:
+        """Largest through-via diameter DRC accepts for this net, or None."""
+        return self._via_limits("via_diameter", net, self.br.min_via_diameter)[1]
+
+    def min_via_drill(self, net: Optional[str]) -> int:
+        """Smallest through-via drill DRC accepts for this net."""
+        return self._via_limits("hole_size", net, self.br.min_through_hole)[0]
+
+    def max_via_drill(self, net: Optional[str]) -> Optional[int]:
+        """Largest through-via drill DRC accepts for this net, or None."""
+        return self._via_limits("hole_size", net, self.br.min_through_hole)[1]
+
     def via_size(self, net: Optional[str]) -> tuple[int, int]:
-        """Through-via diameter and drill: netclass, raised by custom rules on
-        any layer the via crosses, and by the board minimums."""
+        """Through-via diameter and drill to place: a matching rule's opt, else
+        the netclass's; clamped into the rule's [min, max] (see _via_limits);
+        then the diameter is raised to keep the board's minimum annular ring.
+        Rules no size can meet are reported."""
         nc = self.netclass(net)
-        dia, drill = nc.via_diameter, nc.via_drill
-        for ln in self.board.copper_names:
-            A = self.via_view(net, ln)
-            c = self.custom("via_diameter", A, None, ln)
-            if c is not None:
-                dia = max(dia, c.opt if c.opt is not None else 0, c.min or 0)
-            h = self.custom("hole_size", A, None, ln)
-            if h is not None:
-                drill = max(drill, h.opt if h.opt is not None else 0, h.min or 0)
-        dia = max(dia, self.br.min_via_diameter)
-        drill = max(drill, self.br.min_through_hole)
+        sizes = []
+        for kind, default, board_min in (("via_diameter", nc.via_diameter, self.br.min_via_diameter),
+                                         ("hole_size", nc.via_drill, self.br.min_through_hole)):
+            lo, hi, opt = self._via_limits(kind, net, board_min)
+            v = max(opt if opt is not None else default, lo)
+            if hi is not None:
+                v = min(v, hi)
+            sizes.append((v, lo, hi))
+        (dia, dlo, dhi), (drill, _, _) = sizes
         if self.br.min_via_annular_width:
             dia = max(dia, drill + 2 * self.br.min_via_annular_width)
+        if dia < dlo or (dhi is not None and dia > dhi) or any(v < lo or (hi is not None and v > hi)
+                                                               for v, lo, hi in sizes[1:]):
+            self._note("warning", f"net {net!r}: no through via meets the rules (diameter "
+                                  f"{dia} nm, drill {drill} nm chosen); vias of this net will "
+                                  "fail DRC")
         return dia, drill
 
 

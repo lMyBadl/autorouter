@@ -54,11 +54,7 @@ def cmd_info(a) -> int:
 
 def _info(a, board, path) -> int:
     proj = load_project(path)
-    try:
-        dru = load_dru(path)
-    except DruError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
+    dru = load_dru(path)
     rules = Rules(board, proj, dru)
     print(f"{os.path.basename(a.board)}: format {board.version}, copper {', '.join(board.copper_names)}")
     print(f"  {len(board.footprints)} footprints, {len(board.pads)} pads, {len(board.nets)} nets, "
@@ -116,7 +112,11 @@ def main(argv=None) -> int:
     p.add_argument("--strict", action="store_true",
                    help="exit 2 on any warning (board, project, rules file or rule evaluation)")
     a = ap.parse_args(argv)
-    return {"info": cmd_info}[a.cmd](a)
+    try:
+        return {"info": cmd_info}[a.cmd](a)
+    except (DruError, kicad_cli.KicadCliError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

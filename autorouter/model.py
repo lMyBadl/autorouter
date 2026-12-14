@@ -106,6 +106,11 @@ class Via:
     start_end_only: bool = False            # KiCad 10: copper on the start and end layers only
     machined: tuple[str, ...] = ()          # KiCad 10 backdrill / post-machining nodes (warned)
     flashed: Optional[list[str]] = None     # layers with copper now; None = every span layer
+    # Source text of the via's children the model does not interpret (capping,
+    # covering, plugging, filling, free, teardrops, padstack, machining). The
+    # writer copies them verbatim, so a round trip loses nothing; `sizes` and
+    # `machined` are read from them and are not written back separately.
+    extra: tuple[str, ...] = ()
 
     def size_on(self, layer: str) -> int:
         return self.sizes.get(layer, self.size)

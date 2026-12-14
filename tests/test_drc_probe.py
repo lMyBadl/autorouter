@@ -7,16 +7,14 @@ also need KiCad's demos, whose netclasses and rules files they use as shipped.
 import os
 import tempfile
 import unittest
-import warnings
 
 from tests import drc_probe
 
 DEMOS = r"C:\Program Files\KiCad\10.0\share\kicad\demos"
 
 try:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        import pcbnew  # type: ignore  # noqa: F401
+    from tests.kicad_python import import_pcbnew
+    import_pcbnew()
     from autorouter.kicad_cli import find_kicad_cli
     find_kicad_cli()
     HAVE_KICAD = True
@@ -27,11 +25,18 @@ except Exception:  # pragma: no cover - pcbnew or kicad-cli missing
 @unittest.skipUnless(HAVE_KICAD, "needs KiCad's Python (pcbnew) and kicad-cli")
 class DrcProbe(unittest.TestCase):
     def check(self, suite):
+        from autorouter.io.kicad_dru import DruError
         with tempfile.TemporaryDirectory() as work:
-            results = drc_probe.run(suite, work)
+            try:
+                results = drc_probe.run(suite, work)
+            except DruError as e:
+                self.fail(f"{suite.name}: {e}")
+        def ok(r):
+            want = r.pair.expect
+            return r.at == 0 and (r.under == want if want is not None else r.under >= 1)
         bad = [f"{r.pair.kind} {r.pair.layer} {r.pair.net_a}-{r.pair.net_b} ({r.pair.note}): "
-               f"ours {r.clearance} nm, KiCad violations at it {r.at}, 1 um under {r.under}"
-               for r in results if (r.at, r.under) != (0, 1)]
+               f"ours {r.clearance} nm, KiCad violations at it {r.at}, 1 um past it {r.under}"
+               for r in results if not ok(r)]
         self.assertEqual(bad, [], suite.name)
         self.assertEqual([r.others for r in results if r.others], [], "violations between pairs")
 

@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import unittest
 
@@ -6,12 +7,29 @@ from autorouter.io.kicad_pcb import (BoardFormatError, add_routing, load_board, 
                                      strip_routing)
 from autorouter.io.sexpr import parse
 from autorouter.model import Track, Via
-from autorouter.geometry import poly_area
 
 
 def _text(name):
     with open(board_path(name), encoding="utf-8") as f:
         return f.read()
+
+
+def _fields(item) -> str:
+    d = dataclasses.asdict(item)
+    d.pop("uuid")
+    return repr(sorted(d.items()))
+
+
+def assert_roundtrip(test, text, path):
+    """Strip the routing, write the unlocked items back (locked ones stay),
+    and read every field of every track and via back unchanged."""
+    b, _ = read_board(text, path)
+    out = add_routing(strip_routing(text), [t for t in b.tracks if not t.locked],
+                      [v for v in b.vias if not v.locked], seed=0)
+    b2, _ = read_board(out, path)
+    test.assertEqual(sorted(map(_fields, b.tracks)), sorted(map(_fields, b2.tracks)))
+    test.assertEqual(sorted(map(_fields, b.vias)), sorted(map(_fields, b2.vias)))
+    return b
 
 
 @unittest.skipUnless(os.path.exists(board_path("ecc83_pp")), "run `bench.py prepare` first")
@@ -52,15 +70,14 @@ class BoardIOTests(unittest.TestCase):
         self.assertEqual(heads(text), heads(stripped))
         self.assertEqual(strip_routing(stripped), stripped)       # idempotent
 
-    def test_roundtrip_reemits_identical_geometry(self):
-        text = _text("stickhub")
-        b, _ = read_board(text)
-        out = add_routing(strip_routing(text), b.tracks, b.vias, seed=0)
-        b2, _ = read_board(out)
-        key_t = lambda t: (t.start, t.end, t.mid, t.width, t.layer, t.net)
-        key_v = lambda v: (v.pos, v.size, v.drill, v.layers, v.net)
-        self.assertEqual(sorted(map(key_t, b.tracks), key=str), sorted(map(key_t, b2.tracks), key=str))
-        self.assertEqual(sorted(map(key_v, b.vias), key=str), sorted(map(key_v, b2.vias), key=str))
+    def test_roundtrip_reemits_identical_items(self):
+        """Stripping and re-writing the routing gives back every field of every
+        track and via (uuids aside), the unused-layer mode and everything the
+        model does not interpret included: arcs (stickhub), teardrop settings
+        and free vias (Feather)."""
+        for name in ("stickhub", "feather"):
+            with self.subTest(name):
+                assert_roundtrip(self, _text(name), board_path(name))
 
     def test_deterministic_output(self):
         text = strip_routing(_text("ecc83_pp"))
@@ -73,6 +90,50 @@ class BoardIOTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ViaRoundtripTests(unittest.TestCase):
+    """The writer keeps each via's unused-layer mode, zone-layer list and the
+    children the model does not interpret: without them a via removing its
+    unused layers came back with copper on every layer (vme-wren: 4,370 vias,
+    15 new clearance errors and 2 shorts)."""
+
+    def test_synthetic_vias(self):
+        from tests.test_pcbnew_crosscheck import SYNTHETIC
+        if not os.path.exists(SYNTHETIC):
+            self.skipTest("synthetic board missing")
+        b = assert_roundtrip(self, _text_of(SYNTHETIC), SYNTHETIC)
+        modes = {(v.remove_unused_layers, v.keep_end_layers) for v in b.vias}
+        self.assertTrue({(True, True), (True, False), (False, False)} <= modes, modes)
+        self.assertTrue(any(v.sizes for v in b.vias) and any(v.via_type != "through" for v in b.vias))
+
+    def test_start_end_only_free_and_locked(self):
+        text = """(kicad_pcb (version 20260206) (generator "pcbnew")
+(layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+(net "N")
+	(via
+		(at 1 0)
+		(size 0.6)
+		(drill 0.3)
+		(layers "F.Cu" "B.Cu")
+		(start_end_only yes)
+		(free yes)
+		(zone_layer_connections "In1.Cu")
+		(net "N")
+		(uuid "e88c3ef4-25f4-454d-86b4-ab30a1aaa447")
+	)
+)
+"""
+        b = assert_roundtrip(self, text, "<string>")
+        v = b.vias[0]
+        self.assertTrue(v.start_end_only)
+        self.assertEqual(v.zone_layers, ("In1.Cu",))
+        self.assertEqual(v.extra, ("(free yes)",))
+
+    @unittest.skipUnless(os.environ.get("AUTOROUTER_SLOW") and os.path.exists(board_path("vme_wren")),
+                         "set AUTOROUTER_SLOW=1 and run `bench.py prepare --boards vme_wren`")
+    def test_vme_wren(self):
+        assert_roundtrip(self, _text("vme_wren"), board_path("vme_wren"))
 
 
 class ChamferTests(unittest.TestCase):
@@ -127,10 +188,8 @@ class StripTidyTests(unittest.TestCase):
         self.assertEqual(groups, {"mixed": [fp]})            # tracks/outer emptied and removed
         self.assertEqual(list(out.nodes("generated")), [])
         try:
-            import warnings
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                import pcbnew  # type: ignore
+            from tests.kicad_python import import_pcbnew
+            pcbnew = import_pcbnew()
         except ImportError:
             return
         import tempfile
@@ -236,19 +295,37 @@ class TextTests(unittest.TestCase):
                         ("W" * 12 + "\tI", 16), ("\t\tI", 8), ("I\t\t\tI", 12)]:
             self.assertAlmostEqual(line_width(s, mm_), (stop + 10 / 21) * mm_, places=3, msg=s)
 
-    def test_stale_render_cache_falls_back_with_a_warning(self):
+    def test_render_cache_only_checks_the_estimate(self):
+        """kicad-cli's DRC re-renders outline text from the font and never uses
+        the saved outlines (measured), so the obstacle is the estimate for the
+        text as it is now; the saved outlines only check it."""
         from tests.test_pcbnew_crosscheck import SYNTHETIC
+        from autorouter.geometry import signed_dist_point_shape
         if not os.path.exists(SYNTHETIC):
             self.skipTest("run tests/fixtures/make_synthetic.py first")
         text = _text_of(SYNTHETIC)
         b, _ = read_board(text, SYNTHETIC)
-        self.assertFalse([w for w in b.warnings if "outline font" in w], b.warnings)
-        uid = next(str(n.value("uuid")) for n in parse(text).nodes("gr_text") if n.atoms()[0] == "Wide TTF")
+        self.assertFalse([w for w in b.warnings if "outline" in w], b.warnings)
+        node = next(n for n in parse(text).nodes("gr_text") if n.atoms()[0] == "Wide TTF")
+        uid = str(node.value("uuid"))
+        ax, ay = node.get("at").atoms()[:2]
+        x, y = float(ax), float(ay)
         wide = next(g for g in b.graphics if g.uuid == uid)
+        self.assertEqual(len(wide.shape), 1)
+        # cache made for other text: ignored, with a warning; same box
         stale = text.replace('(render_cache "Wide TTF" 20', '(render_cache "Wide TTF!" 20')
         b2, _ = read_board(stale, SYNTHETIC)
-        self.assertEqual(len([w for w in b2.warnings if "outline font" in w]), 1, b2.warnings)
-        wide2 = next(g for g in b2.graphics if g.uuid == wide.uuid)
-        area = lambda g: abs(poly_area(g.shape[0].pts))
-        self.assertGreater(area(wide2), area(wide))        # the estimate is looser than the cache
-
+        self.assertEqual(len([w for w in b2.warnings if "no render cache" in w]), 1, b2.warnings)
+        self.assertEqual(next(g for g in b2.graphics if g.uuid == uid).shape, wide.shape)
+        # text moved 20 mm by another tool, cache left behind: KiCad checks the
+        # text where it now is, so the obstacle must cover that; it covers the
+        # old outlines too, with a warning
+        old_at = f"(at {ax} {ay} "
+        self.assertEqual(text.count(old_at), 1)
+        b3, _ = read_board(text.replace(old_at, f"(at {x + 20:g} {ay} "), SYNTHETIC)
+        self.assertEqual(len([w for w in b3.warnings if "do not fit" in w]), 1, b3.warnings)
+        g3 = next(g for g in b3.graphics if g.uuid == uid)
+        self.assertEqual(len(g3.shape), 2)
+        inside = lambda p, shp: signed_dist_point_shape((int(p[0] * 1e6), int(p[1] * 1e6)), shp) <= 0
+        self.assertTrue(inside((x + 20, y), g3.shape[:1]))      # the text as it is now
+        self.assertTrue(inside((x, y), g3.shape[1:]))           # the saved outlines

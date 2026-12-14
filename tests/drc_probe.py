@@ -19,14 +19,25 @@ cases ("pairs"). Kinds, with the DRC violation type each one probes:
   te  track - board edge cut-out        copper_edge_clearance
   pe  pad - board edge cut-out          copper_edge_clearance
   tw  one track, width = c              track_width
-on outer and inner layers, optionally inside a named rule area.
+  vp  pad (with override) - via         clearance
+  vhp pad copper - via hole, the via has no copper (removes unused layers)
+                                        hole_clearance
+  vd  one via, diameter = c (its minimum) via_diameter
+  vh  one via, drill = c (its minimum)  drill_out_of_range
+  vdx one via, diameter = c (its maximum) via_diameter
+  vhx one via, drill = c (its maximum)  drill_out_of_range
+on outer and inner layers, optionally inside a named rule area. For the
+maximum kinds the second board is 1 um over c instead of under it.
+
+KiCad reports a pair once per layer the two items share, and some pairs (a via
+hole by an SMD pad) twice; such cases set expect=None, "at least one". A case
+with expect=0 records a check KiCad does not make at all.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import warnings
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -42,19 +53,25 @@ class Pair:
     net_a: str
     net_b: str
     width_a: int = 200_000         # track A width, via size, pad height, NPTH drill
-    width_b: int = 200_000         # track B width (B is always a track, except tz: A is)
+    width_b: int = 200_000         # track B width (B is a track, except tz: A is; vp, vhp:
+                                   # B is a via of this size, drilled to half of it)
     pad_clearance: Optional[int] = None
     fp_clearance: Optional[int] = None
     pad_clearance_b: Optional[int] = None   # hp: the SMD pad's override
     zone_clearance: int = 0
     area: Optional[str] = None     # rule area name around the pair
     note: str = ""
+    expect: Optional[int] = 1      # KiCad violations 1 um past c; None: at least one
+    npth_ring: int = 0             # ht, hp: copper ring around the NPTH hole (0: bare hole)
 
 
 VIOLATION = {"tt": "clearance", "vt": "clearance", "pt": "clearance", "tz": "clearance",
              "ht": "hole_clearance", "hp": "hole_clearance", "hh": "hole_to_hole", "te": "copper_edge_clearance",
              "pe": "copper_edge_clearance",
-             "tw": "track_width"}
+             "tw": "track_width", "vp": "clearance", "vhp": "hole_clearance",
+             "vd": "via_diameter", "vh": "drill_out_of_range",
+             "vdx": "via_diameter", "vhx": "drill_out_of_range"}
+MAX_KINDS = {"vdx", "vhx"}           # c is a maximum: probe 1 um over it
 
 
 @dataclass
@@ -76,10 +93,8 @@ class Result:
 
 
 def _pcbnew():
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        import pcbnew  # type: ignore
-    return pcbnew
+    from tests.kicad_python import import_pcbnew
+    return import_pcbnew()
 
 
 def build(suite: Suite, gaps: list[int], path: str) -> list[tuple[str, str]]:
@@ -108,6 +123,18 @@ def build(suite: Suite, gaps: list[int], path: str) -> list[tuple[str, str]]:
         t.SetNet(nets[net])
         b.Add(t)
         return t
+
+    def via(x, y, net, size, drill, mode=None):
+        v = pcbnew.PCB_VIA(b)
+        v.SetPosition(V(x, y))
+        v.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+        v.SetWidth(int(size))
+        v.SetDrill(int(drill))
+        v.SetNet(nets[net])
+        v.Padstack().SetUnconnectedLayerMode(
+            pcbnew.UNCONNECTED_LAYER_MODE_KEEP_ALL if mode is None else mode)
+        b.Add(v)
+        return v
 
     def pad(k, p, x, y):
         """A 2 mm x width_a rectangular pad: SMD on F.Cu, else a keep-all PTH."""
@@ -188,7 +215,7 @@ def build(suite: Suite, gaps: list[int], path: str) -> list[tuple[str, str]]:
             a.SetNumber("")
             a.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
             a.SetAttribute(pcbnew.PAD_ATTRIB_NPTH)
-            a.SetSize(V(p.width_a, p.width_a))
+            a.SetSize(V(p.width_a + 2 * p.npth_ring, p.width_a + 2 * p.npth_ring))
             a.SetDrillSize(V(p.width_a, p.width_a))
             a.SetLayerSet(a.UnplatedHoleMask())
             fp.Add(a)
@@ -240,6 +267,24 @@ def build(suite: Suite, gaps: list[int], path: str) -> list[tuple[str, str]]:
         elif p.kind == "pt":
             a = pad(k, p, x, y)
             off = p.width_a // 2 + gap + p.width_b // 2
+        elif p.kind in ("vp", "vhp"):
+            a = pad(k, p, x, y)
+            if p.kind == "vp":
+                q = via(x + LENGTH // 2, y + p.width_a // 2 + gap + p.width_b // 2, p.net_b,
+                        p.width_b, p.width_b // 2)
+            else:
+                q = via(x + LENGTH // 2, y + p.width_a // 2 + gap + p.width_b // 4, p.net_b,
+                        p.width_b, p.width_b // 2, pcbnew.UNCONNECTED_LAYER_MODE_REMOVE_ALL)
+            uuids.append((a.m_Uuid.AsString(), q.m_Uuid.AsString()))
+            continue
+        elif p.kind in ("vd", "vdx"):
+            a = via(x + LENGTH // 2, y, p.net_a, gap, p.width_b)
+            uuids.append((a.m_Uuid.AsString(), a.m_Uuid.AsString()))
+            continue
+        elif p.kind in ("vh", "vhx"):
+            a = via(x + LENGTH // 2, y, p.net_a, p.width_a, gap)
+            uuids.append((a.m_Uuid.AsString(), a.m_Uuid.AsString()))
+            continue
         elif p.kind == "tz":
             a = track((x, y), (x + LENGTH, y), p.layer, p.net_a, p.width_a)
             top = y + p.width_a // 2 + gap
@@ -291,6 +336,16 @@ def our_clearances(path: str, uuids, suite: Suite) -> list[int]:
         A, B = by_uuid[a], by_uuid[b]
         if p.kind in ("ht", "hp"):
             out.append(rules.hole_clearance(B, A, p.layer))
+        elif p.kind == "vhp":
+            out.append(rules.hole_clearance(A, B, p.layer))
+        elif p.kind == "vd":
+            out.append(rules.min_via_diameter(A.net))
+        elif p.kind == "vh":
+            out.append(rules.min_via_drill(A.net))
+        elif p.kind == "vdx":
+            out.append(rules.max_via_diameter(A.net))
+        elif p.kind == "vhx":
+            out.append(rules.max_via_drill(A.net))
         elif p.kind == "hh":
             out.append(rules.hole_to_hole(A, B))
         elif p.kind in ("te", "pe"):
@@ -339,7 +394,8 @@ def run(suite: Suite, workdir: str) -> list[Result]:
     cs = our_clearances(base, uuids, suite)
     at_path, under_path = path("at"), path("under")
     at_u = build(suite, cs, at_path)
-    under_u = build(suite, [c - 1000 for c in cs], under_path)
+    under_u = build(suite, [c + 1000 if p.kind in MAX_KINDS else c - 1000
+                            for p, c in zip(suite.pairs, cs)], under_path)
     # our view of the built boards must not change with the gap (area membership)
     assert our_clearances(at_path, at_u, suite) == cs
     at, o1 = kicad_violations(at_path, at_u, suite.pairs)
@@ -358,7 +414,9 @@ def synthetic_suite() -> Suite:
     project = {
         "board": {"design_settings": {"rules": {
             "min_clearance": 0.15, "min_track_width": 0.2, "min_hole_clearance": 0.25,
-            "min_copper_edge_clearance": 0.5, "min_hole_to_hole": 0.25}}},
+            "min_copper_edge_clearance": 0.5, "min_hole_to_hole": 0.25,
+            "min_via_diameter": 0.4, "min_through_hole_diameter": 0.3,
+            "min_via_annular_width": 0.05}}},
         "net_settings": {
             "classes": [dict(FULL, name="Default", priority=2147483647),
                         {"name": "HV", "priority": 0, "clearance": 0.6},
@@ -386,6 +444,22 @@ def synthetic_suite() -> Suite:
 (rule "hc_high" (constraint hole_clearance (min 0.4mm)) (condition "A.NetName == 'HX_*'"))
 (rule "ec_low" (constraint edge_clearance (min 0.2mm)) (condition "A.NetName == 'E_*'"))
 (rule "hh_low" (constraint hole_to_hole (min 0.1mm)) (condition "A.NetName == 'HH_*'"))
+(rule "vd_low" (constraint via_diameter (min 0.3mm)) (condition "A.NetName == 'VD_*'"))
+(rule "vd_inner" (layer inner) (constraint via_diameter (min 0.5mm)) (condition "A.NetName == 'VI_*'"))
+(rule "vd_front" (layer F.Cu) (constraint via_diameter (min 0.5mm)) (condition "A.NetName == 'VF_*'"))
+(rule "vd_back" (layer B.Cu) (constraint via_diameter (min 0.5mm)) (condition "A.NetName == 'VB_*'"))
+(rule "vd_max" (constraint via_diameter (max 0.8mm)) (condition "A.NetName == 'VX_*'"))
+(rule "vh_low" (constraint hole_size (min 0.2mm)) (condition "A.NetName == 'VH_*'"))
+(rule "vh_inner" (layer inner) (constraint hole_size (min 0.4mm)) (condition "A.NetName == 'HI_*'"))
+(rule "vh_back" (layer B.Cu) (constraint hole_size (min 0.45mm)) (condition "A.NetName == 'HL_*'"))
+(rule "vh_front" (layer F.Cu) (constraint hole_size (min 0.35mm)) (condition "A.NetName == 'HL_*'"))
+(rule "vh_max" (constraint hole_size (max 0.5mm)) (condition "A.NetName == 'VY_*'"))
+(rule "hh_back" (layer B.Cu) (constraint hole_to_hole (min 0.45mm)) (condition "A.NetName == 'HT_*'"))
+(rule "hh_front" (layer F.Cu) (constraint hole_to_hole (min 0.35mm)) (condition "A.NetName == 'HT_*'"))
+(rule "ec_back" (layer B.Cu) (constraint edge_clearance (min 0.3mm)) (condition "A.NetName == 'EL_*'"))
+(rule "ec_front" (layer F.Cu) (constraint edge_clearance (min 0.2mm)) (condition "A.NetName == 'EL_*'"))
+(rule "ec_inner" (layer inner) (constraint edge_clearance (min 0.3mm)) (condition "A.NetName == 'EM_*'"))
+(rule "hc_inner" (layer inner) (constraint hole_clearance (min 0.35mm)) (condition "A.NetName == 'HQ_*'"))
 """
     P = Pair
     pairs = [
@@ -432,6 +506,8 @@ def synthetic_suite() -> Suite:
           note="hole: rule despite copper override"),
         P("hp", "F.Cu", "", "D39", width_a=MM, width_b=MM, pad_clearance=300_000,
           pad_clearance_b=350_000, note="hole: hole owner's override only"),
+        P("hp", "In1.Cu", "", "D63", width_a=MM, width_b=MM, npth_ring=100_000, expect=0,
+          note="NPTH with a copper ring: KiCad never checks its hole against inner copper"),
         # hole-to-hole, edge clearance, track width: a rule may go under the board min
         P("hh", "F.Cu", "HH_1", "HH_1", width_a=600_000, width_b=600_000, note="hole-to-hole rule"),
         P("hh", "F.Cu", "D40", "D40", width_a=600_000, width_b=600_000, note="hole-to-hole board"),
@@ -442,6 +518,43 @@ def synthetic_suite() -> Suite:
         P("tw", "F.Cu", "W_1", "W_1", note="width rule under the board min"),
         P("tw", "In1.Cu", "W_2", "W_2", note="width rule, inner"),
         P("tw", "F.Cu", "D43", "D43", note="width board minimum"),
+        # a via next to a pad: the pad's override governs copper, not the via's hole
+        P("vp", "F.Cu", "D46", "D47", width_a=MM, width_b=600_000, pad_clearance=450_000,
+          note="via by a pad override"),
+        P("vp", "F.Cu", "O_4", "D48", width_a=MM, width_b=600_000, fp_clearance=400_000,
+          note="via by a footprint override over a rule"),
+        P("vp", "In1.Cu", "D49", "HV8", width_a=MM, width_b=600_000, pad_clearance=350_000,
+          note="via (HV, inner rule) by an override under both", expect=None),
+        P("vp", "F.Cu", "D50", "D51", width_a=MM, width_b=600_000, pad_clearance=100_000,
+          note="via by an override under the board min"),
+        P("vp", "F.Cu", "D52", "HV9", width_a=MM, width_b=600_000, note="via by a pad, no override"),
+        P("vhp", "In1.Cu", "D53", "D54", width_a=MM, width_b=600_000, pad_clearance=400_000,
+          note="via hole (no copper) by a pad override, inner", expect=None),
+        P("vhp", "F.Cu", "D55", "D56", width_a=MM, width_b=600_000, pad_clearance=300_000,
+          note="via hole (no copper) by an SMD pad override", expect=None),
+        P("vhp", "F.Cu", "D60", "D61", width_a=MM, width_b=600_000, pad_clearance=100_000,
+          note="via hole by an override under the board min", expect=None),
+        P("vhp", "In1.Cu", "D57", "HC_2", width_a=MM, width_b=600_000, note="via hole, rule on the via",
+          expect=None),
+        P("vhp", "In1.Cu", "HQ_1", "D62", width_a=MM, width_b=600_000,
+          note="via hole, inner-layer rule on the pad", expect=None),
+        # via sizes: rule minimums may go under the board minimums
+        P("vd", "F.Cu", "VD_1", "VD_1", note="via diameter rule under the board min"),
+        P("vd", "F.Cu", "D58", "D58", note="via diameter board min (not the netclass)"),
+        P("vd", "F.Cu", "VI_1", "VI_1", note="via diameter: inner-layer rule ignored"),
+        P("vd", "F.Cu", "VF_1", "VF_1", note="via diameter: F.Cu rule applies"),
+        P("vd", "F.Cu", "VB_1", "VB_1", note="via diameter: B.Cu rule ignored"),
+        P("vd", "F.Cu", "VX_1", "VX_1", note="max-only rule: board min still applies"),
+        P("vdx", "F.Cu", "VX_2", "VX_2", note="via diameter maximum"),
+        P("vh", "F.Cu", "VH_1", "VH_1", width_a=800_000, note="via drill rule under the board min"),
+        P("vh", "F.Cu", "D59", "D59", width_a=800_000, note="via drill board min"),
+        P("vh", "F.Cu", "HI_1", "HI_1", width_a=800_000, note="via drill: inner-layer rule applies"),
+        P("vh", "F.Cu", "HL_1", "HL_1", width_a=800_000, note="via drill: last rule, any layer"),
+        P("hh", "F.Cu", "HT_1", "HT_1", width_a=600_000, width_b=600_000,
+          note="hole-to-hole: last rule, any layer"),
+        P("te", "In1.Cu", "EL_1", "EL_1", note="edge: last rule, any layer (F.Cu rule, inner track)"),
+        P("te", "F.Cu", "EM_1", "EM_1", note="edge: inner-layer rule on an F.Cu track"),
+        P("vhx", "F.Cu", "VY_1", "VY_1", width_a=800_000, note="via drill maximum"),
     ]
     return Suite("synthetic", project, dru, pairs)
 

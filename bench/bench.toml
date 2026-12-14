@@ -9,7 +9,7 @@
 [bench]
 warning_allowlist = []
 boards = ["ecc83_pp", "pic_programmer", "multichannel_mixer_unrouted", "stickhub", "video", "coldfire",
-          "feather"]
+          "feather", "vme_wren"]
 parallel_drc = 3
 
 # Source boards come from the KiCad demos; `bench.py prepare` copies them here
@@ -42,3 +42,9 @@ pro = "kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pro"
 [boards.feather]
 pcb = "royalblue54L_feather/RoyalBlue54L-Feather.kicad_pcb"
 pro = "royalblue54L_feather/RoyalBlue54L-Feather.kicad_pro"
+
+# 12 copper layers, 4,374 vias that remove unused layers: the flashing cost (docs/design.md).
+# DRC with zone refill takes about 2.5 minutes per run.
+[boards.vme_wren]
+pcb = "vme-wren/vme-wren.kicad_pcb"
+pro = "vme-wren/vme-wren.kicad_pro"

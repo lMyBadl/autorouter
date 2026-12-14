@@ -2,7 +2,10 @@ import os
 import unittest
 
 from tests import ROOT  # noqa: F401
-from autorouter.io.kicad_dru import DruError, ItemView, LayerRequired, parse_dru, parse_value
+from autorouter.io.kicad_dru import (ConditionSyntaxError, DruError, ItemView, LayerRequired,
+                                     Unsupported, compile_condition, load_dru, parse_dru,
+                                     parse_value)
+from autorouter.kicad_cli import KicadCliError
 from autorouter.io.kicad_pro import parse_project, effective_netclass, pattern_matches
 from autorouter.model import Board, CopperLayer, Pad, Track, Via
 from autorouter.rules import Rules, match_dp_suffix
@@ -110,8 +113,56 @@ class DruTests(unittest.TestCase):
     def test_values(self):
         self.assertEqual(parse_value("0.2mm"), 200_000)
         self.assertEqual(parse_value("10mil"), 254_000)
-        self.assertEqual(parse_value("1.5"), 1_500_000)
-        self.assertIsNone(parse_value("45deg"))
+        self.assertEqual(parse_value("0.02in"), 508_000)
+        self.assertEqual(parse_value("0.5 mm"), 500_000)       # unit as its own atom
+        # Measured: KiCad rejects the whole file for each of these.
+        for v in ("1.5", "500um", "500000nm", "20thou", "20mils", "0.02inch", "0.5MM", "20Mil", "45deg"):
+            self.assertIsNone(parse_value(v), v)
+
+    # (condition, nets matched by KiCad) for tracks on nets /A and /B, measured
+    # with kicad-cli DRC (10.0.8) one rule at a time; None: KiCad rejects the file.
+    MEASURED_CONDITIONS = [
+        ("A.NetName == '/A' || A.NetName == '/B' && A.NetName == '/X'", []),    # (a || b) && c
+        ("A.NetName == '/X' && A.NetName == '/B' || A.NetName == '/A'", []),    # a && (b || c)
+        ("1 || 0 && 0", []), ("0 && 0 || 1", []),
+        ("!A.NetName == '/A'", []), ("!(A.NetName == '/A')", ["/B"]),         # (!x) == y
+        ("A.NetName == '/A' && !A.NetName == '/B'", []),
+        ("!0 + 1 == 2", []), ("1 + !0 + 2 == 1", ["/A", "/B"]),                # !(sum)
+        ("1 * !0 + 2 == 0", ["/A", "/B"]), ("!0 == 0 + 1", ["/A", "/B"]), ("!!1 == 1", ["/A", "/B"]),
+        ("!0 == 1", ["/A", "/B"]), ("!1 == 0", ["/A", "/B"]), ("! 0 && 0", []), ("! 1 || 1", ["/A", "/B"]),
+        ("2 + 3 * 4 == 14", ["/A", "/B"]), ("2 + 3 * 4 == 20", []), ("1 - 2 - 3 == -4", ["/A", "/B"]),
+        ("8 / 4 / 2 == 1", ["/A", "/B"]), ("12 / 3 * 2 == 8", ["/A", "/B"]), ("10 - 4 - 3 == 3", ["/A", "/B"]),
+        ("2 * 3 + 1 == 7", ["/A", "/B"]), ("1 + 2 * 3 == 7", ["/A", "/B"]), ("-2 * 3 == -6", ["/A", "/B"]),
+        ("- 2 + 3 == 1", ["/A", "/B"]), ("2 - -1 == 3", ["/A", "/B"]), ("0.5 == 1/2", ["/A", "/B"]),
+        ("1 / 0 == 0", []), ("1. == 1", ["/A", "/B"]), ("1 == 1.0", ["/A", "/B"]),
+        ("-0.1mm < 0", ["/A", "/B"]), ("1in == 25.4mm", ["/A", "/B"]), ("1mil == 0.0254mm", ["/A", "/B"]),
+        ("1 mm == 1mm", ["/A", "/B"]), ("1mm * 2 == 2mm", ["/A", "/B"]), ("1mm + 1 == 2mm", []),
+        ("1mm * 1mm == 1mm", []), ("1mm == 1", []), ("0.5mm < 1", []), ("1deg == 1", ["/A", "/B"]),
+        ("1deg == 1mm", []), ("'1mm' == 1mm", []), ("'a' + 'b' == 'ab'", []),
+        ("A.NetName", []), ("!A.NetName", ["/A", "/B"]), ("1 < 2 && 3", ["/A", "/B"]),
+        ("1 == 1 && !0", ["/A", "/B"]), ("(1 < 2) == (2 < 3)", ["/A", "/B"]),
+        ("A.NetName == '/a'", ["/A"]), ("A.NetName == '/?'", ["/A", "/B"]), ("A.NetName == ''", []),
+        ("A.NetName == '/*' && A.NetName != '*B'", ["/A"]), ("A.Type == 'track'", ["/A", "/B"]),
+        ("3 > 2 > 1", None), ("1 == 1 == 1", None), ("1 < 2 == 1", None), ("A.NetName == '/A' == 1", None),
+        ("true", None), ("1mm == 1000um", None), ("1um == 0.001mm", None), ("1nm == 0.000001mm", None),
+        ("1thou == 1mil", None), ("1e-3 == 0.001", None), (".5 == 0.5", None),
+        ("A.NetName == 'X' &&", None),
+        ("A.NetName < 3", None), ("A.NetName >= 0", None), ("'abc' < 1", None), ("'abc' == 0", None),
+        ("A.NetName > -1", ["/A", "/B"]), ("A.NetName + 1 == 1", ["/A", "/B"]),
+        ("0.1 + 0.2 == 0.3", []), ("1/3 == 0.333333333", []),
+    ]
+
+    def test_condition_grammar_matches_kicad(self):
+        """Precedence is not C's: || binds tighter than &&, and ! tighter than
+        == but looser than +. Every case was measured with kicad-cli."""
+        for cond, nets in self.MEASURED_CONDITIONS:
+            if nets is None:
+                with self.assertRaises(Unsupported, msg=cond):   # ConditionSyntaxError is one too
+                    compile_condition(cond)
+                continue
+            f = compile_condition(cond)
+            got = [n for n in ("/A", "/B") if f(ItemView("Track", net=n), None, "F.Cu")]
+            self.assertEqual(got, nets, cond)
 
     def test_supported_rule_applies(self):
         dru = parse_dru("""(version 1)
@@ -187,7 +238,9 @@ class DruTests(unittest.TestCase):
         self.assertEqual(r.clearance(pad("D", 0), t_hv, "F.Cu"), 600_000)         # 0: no override
         self.assertEqual(r.clearance(pad("D", 300_000), pad("D", 350_000), "F.Cu"), 350_000)
 
-    def test_hole_clearance_uses_the_hole_owners_override(self):
+    def test_hole_clearance_overrides(self):
+        """The hole owner's override, and the copper item's unless the hole is
+        a bare NPTH hole; floored at the board minimum (probed)."""
         dru = parse_dru("""(version 1)
 (rule "lo" (constraint hole_clearance (min 0.1mm)) (condition "A.NetName == 'LO'"))
 (rule "hi" (constraint hole_clearance (min 0.4mm)) (condition "A.NetName == 'HI'"))
@@ -209,6 +262,75 @@ class DruTests(unittest.TestCase):
         self.assertEqual(r.hole_clearance(track("HI"), npth(300_000), "F.Cu"), 300_000)
         copper = Pad("U1", "1", "smd", "HI", (0, 0), 0, ["F.Cu"], {}, local_clearance=300_000)
         self.assertEqual(r.hole_clearance(copper, npth(None), "F.Cu"), 400_000)        # copper's ignored
+        # a via's hole is a copper item's: the pad's override counts, even where the via has no copper
+        via = Via((0, 0), 600_000, 300_000, ("F.Cu", "B.Cu"), "D", remove_unused_layers=True)
+        smd = Pad("U1", "1", "smd", "D", (0, 0), 0, ["F.Cu"], {"F.Cu": None}, local_clearance=300_000)
+        self.assertEqual(r.hole_clearance(smd, via, "F.Cu"), 300_000)
+        smd.local_clearance = 100_000
+        self.assertEqual(r.hole_clearance(smd, via, "F.Cu"), 250_000)                  # floored
+        smd.local_clearance = None
+        self.assertEqual(r.hole_clearance(smd, via, "F.Cu"), 250_000)
+
+    def test_layer_scope_follows_kicad(self):
+        """KiCad checks hole size, hole-to-hole and edge clearance without a
+        layer: the last matching rule wins whatever layer it names. A via's
+        diameter is checked with the rules for F.Cu only (probed)."""
+        dru = parse_dru("""(version 1)
+(rule "eb" (layer B.Cu) (constraint edge_clearance (min 0.3mm)) (condition "A.NetName == 'EL'"))
+(rule "ef" (layer F.Cu) (constraint edge_clearance (min 0.2mm)) (condition "A.NetName == 'EL'"))
+(rule "ei" (layer inner) (constraint edge_clearance (min 0.3mm)) (condition "A.NetName == 'EM'"))
+(rule "hb" (layer B.Cu) (constraint hole_to_hole (min 0.45mm)) (condition "A.NetName == 'HT'"))
+(rule "hf" (layer F.Cu) (constraint hole_to_hole (min 0.35mm)) (condition "A.NetName == 'HT'"))
+(rule "sb" (layer B.Cu) (constraint hole_size (min 0.45mm)) (condition "A.NetName == 'HL'"))
+(rule "sf" (layer F.Cu) (constraint hole_size (min 0.35mm)) (condition "A.NetName == 'HL'"))
+(rule "si" (layer inner) (constraint hole_size (min 0.4mm)) (condition "A.NetName == 'HI'"))
+(rule "vi" (layer inner) (constraint via_diameter (min 0.5mm)) (condition "A.NetName == 'VI'"))
+(rule "vf" (layer F.Cu) (constraint via_diameter (min 0.5mm)) (condition "A.NetName == 'VF'"))
+(rule "vb" (layer B.Cu) (constraint via_diameter (min 0.5mm)) (condition "A.NetName == 'VB'"))
+""")
+        proj = _project([DEFAULT], rules={"min_copper_edge_clearance": 0.5, "min_hole_to_hole": 0.25,
+                                          "min_via_diameter": 0.4, "min_through_hole_diameter": 0.3})
+        b = Board("x", 20260206, [CopperLayer(0, "F.Cu", "signal"), CopperLayer(4, "In1.Cu", "signal"),
+                                  CopperLayer(6, "In2.Cu", "signal"), CopperLayer(2, "B.Cu", "signal")])
+        b.nets = sorted(["EL", "EM", "HT", "HL", "HI", "VI", "VF", "VB", "D"])
+        r = Rules(b, proj, dru)
+        self.assertEqual(r.edge_clearance(Track((0, 0), (1, 0), 1, "In1.Cu", "EL")), 200_000)
+        self.assertEqual(r.edge_clearance(Track((0, 0), (1, 0), 1, "F.Cu", "EM")), 300_000)
+        self.assertEqual(r.edge_clearance(Track((0, 0), (1, 0), 1, "F.Cu", "D")), 500_000)
+        v = Via((0, 0), 600_000, 300_000, ("F.Cu", "B.Cu"), "HT")
+        self.assertEqual(r.hole_to_hole(v, v), 350_000)
+        self.assertEqual(r.min_via_drill("HL"), 350_000)
+        self.assertEqual(r.min_via_drill("HI"), 400_000)
+        self.assertEqual(r.min_via_drill("D"), 300_000)
+        self.assertEqual(r.min_via_diameter("VI"), 400_000)
+        self.assertEqual(r.min_via_diameter("VF"), 500_000)
+        self.assertEqual(r.min_via_diameter("VB"), 400_000)
+
+    def test_via_size(self):
+        """A rule's opt, else the netclass size; clamped to the rule's min and
+        max (a min may go under the board minimum, a max-only rule keeps the
+        board minimum); then widened for the annular ring. A size no via can
+        have is reported."""
+        dru = parse_dru("""(version 1)
+(rule "opt" (constraint via_diameter (opt 0.45mm)) (condition "A.NetName == 'O'"))
+(rule "low" (constraint via_diameter (min 0.3mm)) (condition "A.NetName == 'L'"))
+(rule "max" (constraint via_diameter (max 0.5mm)) (condition "A.NetName == 'X'"))
+(rule "big" (constraint hole_size (min 0.4mm)) (condition "A.NetName == 'B'"))
+(rule "bad" (constraint hole_size (max 0.25mm)) (condition "A.NetName == 'Y'"))
+""")
+        proj = _project([DEFAULT], rules={"min_via_diameter": 0.4, "min_through_hole_diameter": 0.3,
+                                          "min_via_annular_width": 0.1})
+        r = Rules(_board(["O", "L", "X", "B", "Y", "D"]), proj, dru)
+        self.assertEqual(r.via_size("D"), (600_000, 300_000))                 # netclass
+        self.assertEqual(r.via_size("O"), (500_000, 300_000))                 # opt, widened for the ring
+        self.assertEqual(r.min_via_diameter("L"), 300_000)                    # under the board min
+        self.assertEqual(r.min_via_diameter("X"), 400_000)                    # max-only keeps it
+        self.assertEqual(r.max_via_diameter("X"), 500_000)
+        self.assertEqual(r.via_size("X"), (500_000, 300_000))                 # clamped to the max
+        self.assertEqual(r.via_size("B"), (600_000, 400_000))
+        self.assertEqual(r.messages, [])
+        r.via_size("Y")                                                       # drill max under the min
+        self.assertTrue(any("no through via meets the rules" in t for _, t in r.messages), r.messages)
 
     def test_other_minimums_follow_matching_rules(self):
         """Hole-to-hole, edge clearance and track width: a matching rule's min,
@@ -267,22 +389,54 @@ class DruTests(unittest.TestCase):
         self.assertEqual([r.name for r in dru.rules], ["HV", "after"])
         self.assertEqual(dru.warnings, [])
 
-    def test_unreadable_file_stops_the_run(self):
-        """KiCad refuses to run DRC on a rules file that does not parse;
-        routing without its (usually tightening) rules could break them."""
+    def _load(self, text, checker):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "b.kicad_dru"), "w", encoding="utf-8") as f:
+                f.write(text)
+            return load_dru(os.path.join(d, "b.kicad_pcb"), checker=checker)
+
+    def _no_kicad(self, path, text):
+        raise KicadCliError("kicad-cli not found")
+
+    def test_kicad_decides_whether_a_rules_file_is_valid(self):
+        """KiCad ignores every rule of a file it rejects (kicad-cli's DRC says
+        nothing), so a rejected file stops the run; a file KiCad accepts only
+        loses the rules the router cannot read, with a warning."""
+        broken = '(version 1)\n(rule "a" (constraint clearance (min 1mm)) (condition "A.NetName == \'X\' &&"))\n'
+        dru = parse_dru(broken)                      # parsing alone never raises
+        self.assertEqual(dru.rules, [])
+        self.assertEqual(len(dru.unreadable), 1)
+        self.assertIn("'a'", dru.unreadable[0])
+        with self.assertRaises(DruError) as cm:
+            self._load(broken, lambda p, t: False)
+        self.assertIn("KiCad rejects", str(cm.exception))
+        self.assertIn("ends too early", str(cm.exception))
+        # KiCad accepts it (a construct the router cannot read): warning, rule skipped
+        dru = self._load(broken, lambda p, t: True)
+        self.assertEqual(dru.rules, [])
+        self.assertEqual(len(dru.warnings), 1)
+        self.assertIn("KiCad accepts", dru.warnings[0])
+        # no kicad-cli: nothing can tell whether KiCad would use it, so stop
+        with self.assertRaises(DruError) as cm:
+            self._load(broken, self._no_kicad)
+        self.assertIn("could not ask KiCad", str(cm.exception))
+        # a file the router reads fully, rejected by KiCad: still stops
+        with self.assertRaises(DruError) as cm:
+            self._load('(version 1)\n(rule "a" (severity bogus) (constraint clearance (min 1mm)))\n',
+                       lambda p, t: False)
+        self.assertIn("found nothing wrong", str(cm.exception))
+        # a file that does not parse at all stops even if KiCad accepted it
         with self.assertRaises(DruError):
-            parse_dru("""(version 1)
-(rule "a" (constraint clearance (min 1mm))))
-(rule "b" (constraint clearance (min 2mm)))""")
-        with self.assertRaises(DruError) as cm:        # a condition that does not parse
-            parse_dru('(version 1)\n(rule "a" (constraint clearance (min 1mm)) '
-                      '(condition "A.NetName == \'X\' &&"))\n')
-        self.assertIn("'a'", str(cm.exception))
+            self._load('(version 1)\n(rule "a" (constraint clearance (min 1mm))))\n', lambda p, t: True)
+        # no unit: unreadable (KiCad rejects such a file: measured)
+        dru = parse_dru('(version 1)\n(rule "a" (constraint clearance (min 0.5)))\n')
+        self.assertEqual((dru.rules, len(dru.unreadable)), ([], 1))
+        self.assertEqual(len(parse_dru('(rule "a" (constraint clearance (min 0.5mm)))').unreadable), 1)
         # parses, but uses something we do not support: skipped with a warning
         dru = parse_dru('(version 1)\n(rule "a" (constraint clearance (min 1mm)) '
                         '(condition "A.isPlated() && A.fancyNew()"))\n')
-        self.assertEqual(dru.rules, [])
-        self.assertEqual(len(dru.warnings), 1)
+        self.assertEqual((dru.rules, dru.unreadable, len(dru.warnings)), ([], [], 1))
 
     def test_exists_on_layer_checks_the_items_layers(self):
         dru = parse_dru("""(version 1)
@@ -324,7 +478,7 @@ class DruTests(unittest.TestCase):
 
     def test_condition_error_is_reported_once(self):
         dru = parse_dru("""(version 1)
-(rule "cmp" (constraint clearance (min 0.4mm)) (condition "A.NetName < 3"))""")
+(rule "cmp" (constraint clearance (min 0.4mm)) (condition "A.hasNetclass()"))""")
         r = Rules(_board(["A", "B"]), _project([DEFAULT]), dru)
         t = Track((0, 0), (1, 0), 1, "F.Cu", "A")
         u = Track((0, 0), (1, 0), 1, "F.Cu", "B")

@@ -21,12 +21,13 @@ Tabs (measured): a tab moves to the next stop, every 4 font widths, past both
 the character count and the ink so far (in font widths); centre and right
 justification use the full width, tabs included.
 
-Outline (TrueType) fonts: the reader uses the glyph outlines KiCad saves with
-the text (render_cache) when they match the text. Without them the width is
-estimated at TTF_ADV font widths per character, measured as an upper bound
-over 20 installed fonts (regular, bold, italic): the widest glyph, the (c) of
-Segoe UI Emoji, is 1.90 w; Verdana Bold's % is 1.77 w. Fonts beyond those may
-still be wider, so the reader warns whenever it falls back to this estimate.
+Outline (TrueType) fonts: the width is estimated at TTF_ADV font widths per
+character, measured as an upper bound over 20 installed fonts (regular, bold,
+italic): the widest glyph, the (c) of Segoe UI Emoji, is 1.90 w; Verdana
+Bold's % is 1.77 w. KiCad's DRC renders the text from the font each time and
+never uses the outlines saved in the file (render_cache; measured), so the
+estimate is always the obstacle; the reader only checks it against the saved
+outlines, and warns when there are none, or when they do not fit.
 
 Pen: the file's thickness, or KiCad's default w/8 when it is 0; bold text is
 drawn with w/5 whatever the file says. KiCad clamps the drawn pen to a quarter

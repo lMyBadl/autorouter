@@ -377,7 +377,7 @@ def read_board(text: str, path: str = "<string>", max_error: int = 5000) -> tupl
                 locked=n.flag("locked"), uuid=n.value("uuid", ""),
                 mid=_xy_nm(n.get("mid")) if h == "arc" else None))
         elif h == "via":
-            board.vias.append(_read_via(n, L))
+            board.vias.append(_read_via(n, L, text))
         elif h == "zone":
             board.zones.append(_read_zone(n, L, max_error, None))
         elif h.startswith("gr_") and n.value("layer") == "Edge.Cuts":
@@ -620,7 +620,14 @@ def _machining(n: Node) -> tuple[str, ...]:
     return tuple(h for h in _MACHINING if n.get(h) is not None)
 
 
-def _read_via(n: Node, L: _Layers) -> Via:
+# Via children the writer writes from the model (via_text); every other child
+# is kept as source text in Via.extra and copied back verbatim.
+_VIA_MODELED = frozenset(("at", "size", "drill", "layers", "locked", "net", "uuid", "type",
+                          "remove_unused_layers", "keep_end_layers", "start_end_only",
+                          "zone_layer_connections"))
+
+
+def _read_via(n: Node, L: _Layers, text: str = "") -> Via:
     lay = n.get("layers").atoms()
     vt = "through"
     for a in n.atoms():
@@ -646,7 +653,9 @@ def _read_via(n: Node, L: _Layers) -> Via:
                keep_end_layers=n.flag("keep_end_layers"),
                zone_layers=tuple(str(a) for a in zl.atoms()) if zl is not None else (),
                start_end_only=n.flag("start_end_only"),
-               machined=_machining(n))
+               machined=_machining(n),
+               extra=tuple(text[c.span[0]:c.span[1]] for c in n.nodes()
+                           if c.head not in _VIA_MODELED and c.span is not None and text))
 
 
 def _resolve_flashing(board: Board) -> None:
@@ -866,11 +875,11 @@ def _read_copper_graphic(g: Node, conv, max_error: int, warn, fp_ref: Optional[s
         else:
             a = [x for x in g.atoms() if not isinstance(x, Sym)]
             text = str(a[0]) if a else ""
-        shape = (_textbox_shape if k == "text_box" else _text_shape)(
+        shapes = (_textbox_shape if k == "text_box" else _text_shape)(
             g, text, conv, variables, warn, fp_ref)
-        if shape is None:
+        if not shapes:
             return None
-        return CopperGraphic("textbox" if k == "text_box" else "text", layer, (shape,), net,
+        return CopperGraphic("textbox" if k == "text_box" else "text", layer, shapes, net,
                              fp_ref, False, uid)
     prims, exact = _shape_prims(g, conv, max_error)
     if not prims:
@@ -961,7 +970,32 @@ def _expand(text, variables, warn, where):
     return text
 
 
-def _text_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> Optional[RPoly]:
+# Outline (TrueType) text and KiCad's render_cache. Measured with kicad-cli 10.0.8
+# DRC: the saved glyph outlines are never what DRC checks. Text moved in the file
+# without its cache is checked where the text now is; a cache moved by 20 mm is
+# ignored, with the font installed or not (KiCad then substitutes another font).
+# So the obstacle is always the estimate for the text as it is now, which holds
+# for every installed font we measured (text_bounds.TTF_ADV). The cache only
+# checks it: if the saved outlines, placed as saved, poke out of the estimate,
+# the font is wider than we measured or the item was changed by another tool,
+# so the obstacle covers both, with a warning.
+
+def _check_against_cache(est: tuple, cache_shape, where: str, warn, check_pts=None) -> tuple:
+    """est, or est plus the cache's shape if the cache (check_pts, default the
+    corners of cache_shape) does not fit inside est."""
+    if cache_shape is None:
+        warn(f"copper {where} uses an outline font and has no render cache to check its box "
+             "against; its box is an estimate")
+        return est
+    if all(signed_dist_point_shape(q, est) <= 0 for q in (check_pts or cache_shape.pts)):
+        return est
+    warn(f"copper {where}: the outlines KiCad saved with it do not fit the estimate for the "
+         "text as it is now (moved or resized by another tool, or a font wider than measured); "
+         "the obstacle covers both")
+    return est + (cache_shape,)
+
+
+def _text_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> tuple:
     e = _effects(g)
     at = g.get("at").atoms()
     pos = _ip(conv(_xy(g.get("at"))))
@@ -970,16 +1004,17 @@ def _text_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> Optional[R
     knockout = lay is not None and any(isinstance(x, Sym) and x == "knockout" for x in lay.atoms())
     where = f"{text!r}" + (f" in {fp_ref}" if fp_ref else "")
     text = _expand(text, variables, warn, where)
-    if e["ttf"]:
-        cached = _render_cache_points(g, text, angle)
-        if cached is not None:
-            pen = pen_width(e["w"], e["thickness"], e["bold"])
-            margin = (max(pen / 2, e["h"] / 9) + pen) if knockout else 0.0
-            return _frame_box(cached, pos, angle, margin)
-        warn(f"copper text {where} uses an outline font and has no render cache matching "
-             "its text; its box is an estimate")
-    return text_box(text, pos, angle, e["w"], e["h"], e["thickness"], e["hjust"], e["vjust"],
-                    e["mirror"], e["italic"], e["bold"], knockout, e["line_spacing"], e["ttf"])
+    est = (text_box(text, pos, angle, e["w"], e["h"], e["thickness"], e["hjust"], e["vjust"],
+                    e["mirror"], e["italic"], e["bold"], knockout, e["line_spacing"], e["ttf"]),)
+    if not e["ttf"]:
+        return est
+    cached = _render_cache_points(g, text, angle)
+    cache_shape = None
+    if cached is not None:
+        pen = pen_width(e["w"], e["thickness"], e["bold"])
+        margin = (max(pen / 2, e["h"] / 9) + pen) if knockout else 0.0
+        cache_shape = _frame_box(cached, pos, angle, margin)
+    return _check_against_cache(est, cache_shape, f"text {where}", warn)
 
 
 def _render_cache_points(g: Node, text: str, angle: float) -> Optional[list]:
@@ -1011,7 +1046,7 @@ def _frame_box(pts, pos: Pt, angle: float, margin: float) -> RPoly:
     return RPoly(tuple(place(c, pos, angle) for c in corners), 1)    # 1 nm: rounding
 
 
-def _textbox_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> Optional[RPoly]:
+def _textbox_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> tuple:
     """Text box on copper: its frame, grown enough to hold the wrapped text
     even if it overflows (every word on its own line, longest word unbroken)."""
     from .text_bounds import CAP, LINE_PITCH, M_BOT, M_TOP, M_X, line_width
@@ -1022,16 +1057,10 @@ def _textbox_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> Optiona
         (x0, y0), (x1, y1) = _xy(g.get("start")), _xy(g.get("end"))
         corners = [conv(q) for q in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
     if len(corners) < 3:
-        return None
+        return ()
     where = f"text box {text[:20]!r}" + (f" in {fp_ref}" if fp_ref else "")
     text = _expand(text, variables, warn, where)
     frame = RPoly(tuple(_ip(c) for c in corners), 0)
-    if e["ttf"]:
-        angle = float(g.value("angle", 0) or 0)
-        cached = _render_cache_points(g, text, angle)
-        if cached is not None:
-            out = max((signed_dist_point_shape(q, (frame,)) for q in cached), default=0.0)
-            return RPoly(frame.pts, int(math.ceil(max(out, 0.0))) + _width(g) + 1)
     bw = math.hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1])
     bh = math.hypot(corners[3][0] - corners[0][0], corners[3][1] - corners[0][1]) if len(corners) > 3 else 0
     words = text.split() or [""]
@@ -1043,10 +1072,16 @@ def _textbox_shape(g: Node, text: str, conv, variables, warn, fp_ref) -> Optiona
     pen = pen_width(e["w"], e["thickness"], e["bold"])
     over = max(0.0, longest - bw, need_h - bh)
     grow = over + max(M_X * max(e["w"], e["h"]), M_TOP * e["h"], M_BOT * e["h"]) + pen + _width(g)
-    if e["ttf"]:
-        warn(f"copper {where} uses an outline font and has no render cache matching its "
-             "text; its box is an estimate")
-    return RPoly(frame.pts, int(math.ceil(grow)))
+    est = (RPoly(frame.pts, int(math.ceil(grow))),)
+    if not e["ttf"]:
+        return est
+    cached = _render_cache_points(g, text, float(g.value("angle", 0) or 0))
+    cache_shape = None
+    if cached is not None:
+        x0, y0 = min(q[0] for q in cached), min(q[1] for q in cached)
+        x1, y1 = max(q[0] for q in cached), max(q[1] for q in cached)
+        cache_shape = RPoly(tuple(_ip(q) for q in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))), 1)
+    return _check_against_cache(est, cache_shape, where, warn, cached)
 
 
 # ----------------------------------------------------------------- writer
@@ -1078,12 +1113,23 @@ def track_text(t: Track, uid: str) -> str:
 
 
 def via_text(v: Via, uid: str) -> str:
+    """A via as KiCad 10 writes it: the modelled fields, including the
+    unused-layer mode (whether a via has copper on a layer depends on it), then
+    the children the model does not interpret, verbatim (Via.extra)."""
     head = "\t(via" if v.via_type == "through" else f"\t(via {v.via_type}"
     lines = [head, f"\t\t(at {fmt_mm(v.pos[0] / 1e6)} {fmt_mm(v.pos[1] / 1e6)})",
              f"\t\t(size {fmt_mm(v.size / 1e6)})", f"\t\t(drill {fmt_mm(v.drill / 1e6)})",
              f"\t\t(layers {quote(v.layers[0])} {quote(v.layers[1])})"]
     if v.locked:
         lines.append("\t\t(locked yes)")
+    if v.start_end_only:
+        lines.append("\t\t(start_end_only yes)")
+    elif v.remove_unused_layers:
+        lines += ["\t\t(remove_unused_layers yes)",
+                  f"\t\t(keep_end_layers {'yes' if v.keep_end_layers else 'no'})"]
+    if v.start_end_only or v.remove_unused_layers:
+        lines.append("\t\t(zone_layer_connections" + "".join(f" {quote(z)}" for z in v.zone_layers) + ")")
+    lines += ["\t\t" + x for x in v.extra]
     if v.net:
         lines.append(f"\t\t(net {quote(v.net)})")
     lines += [f"\t\t(uuid {quote(uid)})", "\t)"]
