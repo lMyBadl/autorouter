@@ -239,8 +239,9 @@ class DruTests(unittest.TestCase):
         self.assertEqual(r.clearance(pad("D", 300_000), pad("D", 350_000), "F.Cu"), 350_000)
 
     def test_hole_clearance_overrides(self):
-        """The hole owner's override, and the copper item's unless the hole is
-        a bare NPTH hole; floored at the board minimum (probed)."""
+        """The hole owner's override, and the copper item's unless the hole's
+        owner is no copper item (a bare NPTH hole); floored at the board
+        minimum (probed)."""
         dru = parse_dru("""(version 1)
 (rule "lo" (constraint hole_clearance (min 0.1mm)) (condition "A.NetName == 'LO'"))
 (rule "hi" (constraint hole_clearance (min 0.4mm)) (condition "A.NetName == 'HI'"))
@@ -249,8 +250,8 @@ class DruTests(unittest.TestCase):
         r = Rules(_board(["LO", "HI", "D"]), proj, dru)
 
         def npth(ovr):
-            return Pad("H1", "", "np_thru_hole", None, (0, 0), 0, ["F.Cu", "B.Cu"], {},
-                       local_clearance=ovr)
+            return Pad("H1", "", "np_thru_hole", None, (0, 0), 0, [], {},
+                       local_clearance=ovr, copper_item=False)
 
         def track(net):
             return Track((0, 0), (1, 0), 1, "F.Cu", net)
@@ -270,6 +271,55 @@ class DruTests(unittest.TestCase):
         self.assertEqual(r.hole_clearance(smd, via, "F.Cu"), 250_000)                  # floored
         smd.local_clearance = None
         self.assertEqual(r.hole_clearance(smd, via, "F.Cu"), 250_000)
+
+    def test_npth_copper_that_is_no_copper_item(self):
+        """An NPTH pad that is no copper item (a circle over a slot, a padstack
+        bare on some layers) may have copper; KiCad checks it only through an
+        override (probed, drc_probe.npth_suite): the pad's own or its
+        footprint's, floored, even when the other pad's is larger; else the
+        other pad's own, not floored, and not its footprint's; else nothing,
+        and this gives the usual clearance, which the router keeps anyway.
+        The other pad's override does not count against its hole. An NPTH
+        pad that is a copper item gets the usual clearances."""
+        dru = parse_dru('(version 1)\n(rule "r" (constraint clearance (min 0.5mm)) '
+                        '(condition "A.NetName == \'R*\'"))\n')
+        proj = _project([DEFAULT, {"name": "HV", "priority": 0, "clearance": 0.6}],
+                        patterns=[("HV*", "HV")], rules={"min_clearance": 0.15, "min_hole_clearance": 0.25})
+        r = Rules(_board(["D", "HV1", "R1"]), proj, dru)
+
+        def npth(own=None, fp=None, item=False):
+            return Pad("H1", "", "np_thru_hole", None, (0, 0), 0, ["F.Cu"], {"F.Cu": None},
+                       local_clearance=own if own is not None else fp, pad_clearance=own, copper_item=item)
+
+        def smd(own=None, fp=None):
+            return Pad("U1", "1", "smd", "D", (0, 0), 0, ["F.Cu"], {"F.Cu": None},
+                       local_clearance=own if own is not None else fp, pad_clearance=own)
+
+        def track(net):
+            return Track((0, 0), (1, 0), 1, "F.Cu", net)
+
+        for a, b, want, why in [
+                (npth(), track("D"), 200_000, "KiCad no check: the usual"),
+                (npth(), track("HV1"), 600_000, "KiCad no check: the usual"),
+                (npth(), track("R1"), 500_000, "KiCad no check: the usual"),
+                (npth(350_000), track("HV1"), 350_000, "own override"),
+                (npth(100_000), track("D"), 150_000, "own override floored"),
+                (npth(fp=300_000), track("D"), 300_000, "own footprint's override"),
+                (npth(), smd(400_000), 400_000, "the SMD pad's override"),
+                (npth(), smd(100_000), 100_000, "the SMD pad's override, not floored"),
+                (smd(100_000), npth(), 100_000, "either order"),
+                (npth(350_000), smd(400_000), 350_000, "own beats a larger one"),
+                (smd(400_000), npth(fp=350_000), 350_000, "own footprint's beats a larger one"),
+                (npth(0, fp=350_000), smd(400_000), 400_000, "own 0 hides its footprint's"),
+                (npth(), smd(fp=450_000), 450_000, "SMD footprint's: KiCad no check; the usual"),
+                (npth(), smd(fp=100_000), 150_000, "SMD footprint's: the usual, floored"),
+                (npth(item=True), smd(100_000), 150_000, "a copper item: floored"),
+                (npth(350_000, item=True), smd(400_000), 400_000, "a copper item: the larger"),
+                (npth(item=True), track("HV1"), 600_000, "a copper item: netclass")]:
+            self.assertEqual(r.clearance(a, b, "F.Cu"), want, why)
+        self.assertEqual(r.hole_clearance(smd(400_000), npth(), "F.Cu"), 250_000)
+        self.assertEqual(r.hole_clearance(smd(400_000), npth(item=True), "F.Cu"), 400_000)
+        self.assertEqual(r.hole_clearance(track("D"), npth(fp=400_000), "F.Cu"), 400_000)
 
     def test_layer_scope_follows_kicad(self):
         """KiCad checks hole size, hole-to-hole and edge clearance without a
@@ -331,6 +381,64 @@ class DruTests(unittest.TestCase):
         self.assertEqual(r.messages, [])
         r.via_size("Y")                                                       # drill max under the min
         self.assertTrue(any("no through via meets the rules" in t for _, t in r.messages), r.messages)
+
+    def test_via_limits_by_via_type(self):
+        """Probed on KiCad 10.0.8 for through, blind, buried and micro vias:
+        diameter rules are matched on F.Cu whatever layers the via spans,
+        drill rules on any layer; a microvia's drill minimum is the board's
+        microvia one, its diameter minimum its netclass's microvia size (the
+        board's microvia minimum diameter is not checked)."""
+        dru = parse_dru("""(version 1)
+(rule "front" (layer F.Cu) (constraint via_diameter (min 0.5mm)) (condition "A.NetName == 'F'"))
+(rule "inner" (layer inner) (constraint via_diameter (min 0.5mm)) (condition "A.NetName == 'I'"))
+(rule "hole_in" (layer inner) (constraint hole_size (min 0.4mm)) (condition "A.NetName == 'H'"))
+(rule "micro" (constraint via_diameter (min 0.2mm)) (condition "A.NetName == 'M' && A.isMicroVia()"))
+""")
+        proj = _project([dict(DEFAULT, microvia_diameter=0.3, microvia_drill=0.15),
+                         {"name": "Small", "priority": 0, "microvia_diameter": 0.18}],
+                        patterns=[("S", "Small")],
+                        rules={"min_via_diameter": 0.4, "min_through_hole_diameter": 0.3,
+                               "min_microvia_diameter": 0.25, "min_microvia_drill": 0.1})
+        r = Rules(_board(["F", "I", "H", "M", "S", "D"]), proj, dru)
+        for vt in ("through", "blind", "buried"):
+            self.assertEqual(r.min_via_diameter("F", vt), 500_000, vt)    # F.Cu rule, any via
+            self.assertEqual(r.min_via_diameter("I", vt), 400_000, vt)    # inner rule never
+            self.assertEqual(r.min_via_drill("H", vt), 400_000, vt)       # any layer
+            self.assertEqual(r.min_via_drill("D", vt), 300_000, vt)
+        self.assertEqual(r.min_via_diameter("D", "micro"), 300_000)        # netclass microvia size
+        self.assertEqual(r.min_via_diameter("S", "micro"), 180_000)        # ... under the board's
+        self.assertEqual(r.min_via_diameter("M", "micro"), 200_000)        # a rule wins
+        self.assertEqual(r.min_via_diameter("M", "through"), 400_000)      # rule asks for microvias
+        self.assertEqual(r.min_via_drill("D", "micro"), 100_000)           # board microvia drill
+        self.assertEqual(r.via_size("D", "micro"), (300_000, 150_000))     # netclass microvia sizes
+
+    def test_via_limits_by_span(self):
+        """A rule's condition may ask which layers a via is on (probed:
+        tests/drc_probe.py HB_*, VE_*). The size queries take the via's span,
+        and agree with via_size for that span; without one the via spans
+        every layer."""
+        dru = parse_dru("""(version 1)
+(rule "back" (constraint hole_size (min 0.45mm)) (condition "A.existsOnLayer('B.Cu')"))
+(rule "in2" (constraint via_diameter (min 0.9mm) (max 1.2mm)) (condition "A.existsOnLayer('In2.Cu')"))
+""")
+        proj = _project([DEFAULT], rules={"min_via_diameter": 0.4, "min_through_hole_diameter": 0.3})
+        b = Board("x", 20260206, [CopperLayer(0, "F.Cu", "signal", 0), CopperLayer(4, "In1.Cu", "signal", 1),
+                                  CopperLayer(6, "In2.Cu", "signal", 2), CopperLayer(2, "B.Cu", "signal", 3)])
+        b.nets = ["D"]
+        r = Rules(b, proj, dru)
+        cases = {("blind", ("F.Cu", "In1.Cu")): (400_000, None, 300_000),
+                 ("blind", ("In2.Cu", "B.Cu")): (900_000, 1_200_000, 450_000),
+                 ("buried", ("In1.Cu", "In2.Cu")): (900_000, 1_200_000, 300_000),
+                 ("through", ("F.Cu", "B.Cu")): (900_000, 1_200_000, 450_000),
+                 ("through", None): (900_000, 1_200_000, 450_000)}
+        for (vt, span), (dmin, dmax, hmin) in cases.items():
+            got = (r.min_via_diameter("D", vt, span), r.max_via_diameter("D", vt, span),
+                   r.min_via_drill("D", vt, span))
+            self.assertEqual(got, (dmin, dmax, hmin), (vt, span))
+            self.assertIsNone(r.max_via_drill("D", vt, span))
+            dia, drill = r.via_size("D", vt, span)
+            self.assertEqual((dia, drill), (max(600_000, dmin), max(300_000, hmin)), (vt, span))
+            self.assertTrue(dmin <= dia and (dmax is None or dia <= dmax) and drill >= hmin, (vt, span))
 
     def test_other_minimums_follow_matching_rules(self):
         """Hole-to-hole, edge clearance and track width: a matching rule's min,
@@ -417,10 +525,12 @@ class DruTests(unittest.TestCase):
         self.assertEqual(dru.rules, [])
         self.assertEqual(len(dru.warnings), 1)
         self.assertIn("KiCad accepts", dru.warnings[0])
-        # no kicad-cli: nothing can tell whether KiCad would use it, so stop
-        with self.assertRaises(DruError) as cm:
-            self._load(broken, self._no_kicad)
-        self.assertIn("could not ask KiCad", str(cm.exception))
+        # no kicad-cli: nothing can tell whether KiCad would use it, so stop,
+        # whether or not the router reads every rule (same result on every computer)
+        for text in (broken, '(version 1)\n(rule "a" (constraint clearance (min 1mm)))\n'):
+            with self.assertRaises(DruError) as cm:
+                self._load(text, self._no_kicad)
+            self.assertIn("could not ask KiCad", str(cm.exception))
         # a file the router reads fully, rejected by KiCad: still stops
         with self.assertRaises(DruError) as cm:
             self._load('(version 1)\n(rule "a" (severity bogus) (constraint clearance (min 1mm)))\n',

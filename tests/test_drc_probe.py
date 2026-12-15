@@ -43,6 +43,9 @@ class DrcProbe(unittest.TestCase):
     def test_synthetic_rules(self):
         self.check(drc_probe.synthetic_suite())
 
+    def test_npth_copper(self):
+        self.check(drc_probe.npth_suite())
+
     @unittest.skipUnless(os.path.isdir(os.path.join(DEMOS, "vme-wren")), "KiCad demos not installed")
     def test_vme_wren_rules(self):
         self.check(drc_probe.demo_suite("vme", DEMOS))

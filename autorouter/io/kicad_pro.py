@@ -83,6 +83,7 @@ class Project:
     patterns: list[tuple[str, str]] = field(default_factory=list)     # (pattern, class)
     rules: BoardRules = field(default_factory=BoardRules)
     warnings: list[str] = field(default_factory=list)
+    text_variables: dict[str, str] = field(default_factory=dict)     # ${NAME} -> value, as written
 
     @property
     def default(self) -> NetClass:
@@ -137,6 +138,9 @@ def parse_project(j: dict, path: Optional[str] = None) -> Project:
     for k in ("allow_blind_buried_vias", "allow_microvias", "use_height_for_length_calcs"):
         if k in r:
             setattr(br, k, bool(r[k]))
+    tv = j.get("text_variables") or {}
+    if isinstance(tv, dict):
+        proj.text_variables = {str(k): str(v) for k, v in tv.items() if isinstance(v, str)}
     return proj
 
 

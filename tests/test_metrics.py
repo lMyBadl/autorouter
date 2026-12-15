@@ -1,9 +1,10 @@
 """Feasibility bound: capacity per free stretch, demand at minimum width."""
 
+import re
 import unittest
 
 from tests import ROOT  # noqa: F401
-from autorouter.geometry import Capsule, RPoly, mm
+from autorouter.geometry import Capsule, RPoly, mm, signed_dist_point_shape
 from autorouter.io.kicad_pro import parse_project
 from autorouter.metrics import feasibility_bound, line_capacity
 from autorouter.model import Board, CopperLayer, EdgeShape, Pad, Track
@@ -118,5 +119,133 @@ class FeasibilityBoundTests(unittest.TestCase):
         # F.Cu: 0.5..3 and 5..8.5 (gap 0 at the keepout) -> 2.5 + 0.2 + 3.5 + 0.2; B.Cu: 8.0 + 0.2
         self.assertAlmostEqual(cut.capacity_mm, (2.5 + 0.2) + (3.5 + 0.2) + (8.0 + 0.2))
 
+
+class ObstacleExcessTests(unittest.TestCase):
+    """Capacity must stay an over-estimate: no obstacle may block more of a
+    cut line than its true copper grown by its gap."""
+
+    def _blocked(self, obst, axis, c):
+        from autorouter.metrics import prim_section
+        return sorted((a - g, b + g) for prim, g in obst for a, b in prim_section(prim, axis, c))
+
+    def test_arc_track_blocks_only_where_the_arc_is(self):
+        """A locked arc from (0, 0) to (10, 0) mm bulging to y = -3 mm meets
+        the line y = 0 at its ends only; its chord would block all of it."""
+        from autorouter.metrics import layer_obstacles
+        from autorouter.rules import Rules
+        b = _board()
+        b.tracks.append(Track((0, 0), (10 * MM, 0), 200_000, "F.Cu", "B", locked=True, mid=(5 * MM, -3 * MM)))
+        obst = layer_obstacles(b, Rules(b, _proj()), ["F.Cu"], 200_000)["F.Cu"]
+        arc = [(p, g) for p, g in obst if isinstance(p, Capsule) and p.r == 100_000]
+        self.assertGreater(len(arc), 4)
+        blocked = self._blocked(arc, 1, 0)
+        self.assertTrue(blocked)
+        for a, b_ in blocked:     # near the ends only (the chord would block 0..10 mm)
+            self.assertTrue(b_ <= MM or a >= 9 * MM, (a, b_))
+        # and the copper is still all there: every point of the arc's band is in a capsule grown by its gap
+        import math
+        # the circle through (0,0), (5,-3), (10,0): centre (5, 2.6667), radius 5.6667 (mm);
+        # the arc runs either side of straight down by asin(5 / 5.6667)
+        cx, cy, r = 5 * MM, 8 / 3 * MM, 17 / 3 * MM
+        half = math.asin(5 / (17 / 3))
+        for k in range(51):
+            ang = -math.pi / 2 + (2 * k / 50 - 1) * half
+            for rr in (r - 100_000, r + 100_000):
+                q = (cx + rr * math.cos(ang), cy + rr * math.sin(ang))
+                self.assertTrue(any(signed_dist_point_shape(q, (p,)) <= g for p, g in arc), q)
+
+    def test_text_and_curves(self):
+        """Text (an estimate) is left out; a curve's chords block with their
+        gap reduced by how far they may reach past the curve."""
+        from autorouter.io.kicad_pcb import read_board
+        from autorouter.metrics import layer_obstacles
+        from autorouter.rules import Rules
+        b, _ = read_board("""(kicad_pcb (version 20260206) (generator "pcbnew")
+(layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+(gr_arc (start 0 0) (mid 5 -3) (end 10 0) (stroke (width 0.2) (type solid)) (layer "F.Cu") (uuid "a1"))
+(gr_text "TEXT" (at 20 0 0) (layer "F.Cu") (uuid "t1") (effects (font (size 1 1) (thickness 0.15))))
+(gr_line (start 30 0) (end 35 0) (stroke (width 0.2) (type solid)) (layer "F.Cu") (uuid "l1"))
+)""")
+        kinds = {g.kind: g for g in b.graphics}
+        self.assertEqual((kinds["text"].excess, kinds["line"].excess), (None, 0))
+        self.assertTrue(0 < kinds["arc"].excess <= 2 * (b.max_error + 2))
+        obst = layer_obstacles(b, Rules(b, _proj()), ["F.Cu"], 200_000)["F.Cu"]
+        gaps = {}
+        for prim, g in obst:
+            x = prim.bbox()[0]
+            gaps.setdefault("line" if x >= 29 * MM else "text" if x >= 15 * MM else "arc", set()).add(g)
+        self.assertNotIn("text", gaps)
+        self.assertEqual(gaps["line"], {200_000 - 2})
+        self.assertEqual(gaps["arc"], {200_000 - kinds["arc"].excess - 2})
+
+    def test_custom_pad_curves(self):
+        from autorouter.io.kicad_pcb import read_board
+        b, _ = read_board("""(kicad_pcb (version 20260206) (generator "pcbnew")
+(layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+(footprint "x:c" (layer "F.Cu") (at 10 10) (property "Reference" "J1" (at 0 0) (layer "F.SilkS"))
+  (pad "1" smd custom (at 0 0) (size 1 1) (layers "F.Cu") (uuid "p1")
+    (options (clearance outline) (anchor rect))
+    (primitives (gr_arc (start 0 0) (mid 2 -1) (end 4 0) (width 0.3))))
+  (pad "2" smd rect (at 5 0) (size 1 1) (layers "F.Cu") (uuid "p2")))
+)""")
+        custom, plain = b.pads
+        self.assertTrue(0 < custom.excess <= 2 * (b.max_error + 2))
+        self.assertEqual(plain.excess, 0)
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class PadIdentityTests(unittest.TestCase):
+    """References are not unique (KiCad's tinytapeout demo has 130 footprints
+    named STITCH1), so pads are told apart by footprint position, number and
+    occurrence, and a net's pads are counted that way."""
+
+    BOARD = """(kicad_pcb (version 20260206) (generator "pcbnew")
+(layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+(footprint "x:stitch" (layer "F.Cu") (at 10 10) (property "Reference" "STITCH1" (at 0 0) (layer "F.SilkS"))
+  (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "N") (uuid "u1"))
+  (pad "1" smd rect (at 3 0) (size 1 1) (layers "F.Cu") (net "M") (uuid "u2")))
+(footprint "x:stitch" (layer "F.Cu") (at 20 10) (property "Reference" "STITCH1" (at 0 0) (layer "F.SilkS"))
+  (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "N") (uuid "u3")))
+)
+"""
+
+    def test_repeated_references(self):
+        from autorouter.io.kicad_pcb import read_board
+        from autorouter.metrics import demand_nets
+        from autorouter.rules import Rules
+        b, _ = read_board(self.BOARD)
+        self.assertEqual([p.key for p in b.pads], [(0, "1", 0), (0, "1", 1), (1, "1", 0)])
+        self.assertEqual([p.ident for p in b.pads], ["STITCH1 pad 1 at (10.00, 10.00) mm",
+                                                     "STITCH1 pad 1 at (13.00, 10.00) mm",
+                                                     "STITCH1 pad 1 at (20.00, 10.00) mm"])
+        # N joins pad 1 of two footprints that share a reference: it needs routing
+        self.assertEqual(demand_nets(b, Rules(b, parse_project({}))), ["N"])
+
+    def test_tinytapeout_demo(self):
+        try:
+            from autorouter import kicad_cli
+            kicad_cli.find_kicad_cli()
+        except Exception:  # noqa: BLE001
+            self.skipTest("needs kicad-cli")
+        import os
+        import shutil
+        import tempfile
+        from autorouter import kicad_cli
+        from autorouter.io.kicad_pcb import load_board
+        src = os.path.join(os.path.dirname(os.path.dirname(kicad_cli.find_kicad_cli())),
+                           "share", "kicad", "demos", "tiny_tapeout", "tinytapeout-demo.kicad_pcb")
+        if not os.path.exists(src):
+            self.skipTest("KiCad's tinytapeout demo is not installed")
+        with tempfile.TemporaryDirectory() as d:
+            copy = os.path.join(d, "t.kicad_pcb")
+            shutil.copyfile(src, copy)
+            kicad_cli.upgrade(copy)
+            b = load_board(copy)
+        stitch = [p for p in b.pads if p.footprint == "STITCH1"]
+        self.assertGreaterEqual(len(stitch), 130)
+        self.assertEqual(len({p.key for p in b.pads}), len(b.pads))
+        # messages name a pad by reference, number and position, which a user can find
+        self.assertTrue(all(re.fullmatch(r"\S+ pad \S+ at \(-?\d+\.\d\d, -?\d+\.\d\d\) mm", p.ident)
+                            for p in stitch), stitch[0].ident)

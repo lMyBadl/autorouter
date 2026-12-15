@@ -439,7 +439,13 @@ def load_dru(pcb_path: str, checker="kicad") -> DruResult:
     ``checker(pcb_path, text) -> bool`` says whether KiCad accepts the file
     (default: ``kicad_cli.rules_accepted``); it may raise KicadCliError when
     it cannot tell. ``checker=None`` skips the check: unreadable parts are then
-    only listed in ``unreadable``, and their rules skipped.
+    only listed in ``unreadable``, and their rules skipped (tests only).
+
+    A rules file is used only once KiCad has accepted it. KiCad ignores every
+    rule of a file it rejects, and nothing short of asking KiCad tells such a
+    file apart from one it accepts, so without kicad-cli the load stops, even
+    if the router reads every rule: the result is then the same on every
+    computer.
     """
     p = os.path.splitext(pcb_path)[0] + ".kicad_dru"
     if not os.path.exists(p):
@@ -467,12 +473,9 @@ def load_dru(pcb_path: str, checker="kicad") -> DruResult:
                        f"in it without saying so, and the PCB editor reports the error. Fix the "
                        f"file first. {hint}")
     if accepted is None:
-        if res.unreadable:
-            raise DruError(f"the router cannot read part of {name} ({found}), and could not ask "
-                           f"KiCad whether the file is valid ({why}). Set KICAD_CLI, or fix the file.")
-        res.messages.append(("warning", f"could not check {name} with KiCad ({why}); "
-                                        "KiCad ignores every rule of a file it rejects"))
-        return res
+        raise DruError(f"could not ask KiCad whether {name} is valid ({why}). KiCad ignores every "
+                       "rule of a file it rejects, so the router uses a rules file only once "
+                       "kicad-cli has accepted it. Set KICAD_CLI to kicad-cli's path.")
     if res.file_unreadable:
         raise DruError(f"KiCad accepts {name}, but the router cannot read it at all ({found}).")
     for u in res.unreadable:

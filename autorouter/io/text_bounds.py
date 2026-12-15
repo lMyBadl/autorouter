@@ -22,12 +22,14 @@ the character count and the ink so far (in font widths); centre and right
 justification use the full width, tabs included.
 
 Outline (TrueType) fonts: the width is estimated at TTF_ADV font widths per
-character, measured as an upper bound over 20 installed fonts (regular, bold,
-italic): the widest glyph, the (c) of Segoe UI Emoji, is 1.90 w; Verdana
-Bold's % is 1.77 w. KiCad's DRC renders the text from the font each time and
-never uses the outlines saved in the file (render_cache; measured), so the
-estimate is always the obstacle; the reader only checks it against the saved
-outlines, and warns when there are none, or when they do not fit.
+character, an upper bound over the 20 fonts installed where it was measured
+(regular, bold, italic): the widest glyph, the (c) of Segoe UI Emoji, is
+1.90 w; Verdana Bold's % is 1.77 w. Nothing makes it hold for any other font,
+so it is only a start: KiCad's DRC draws the text from the font on the
+computer that runs it and never uses the outlines saved in the file
+(render_cache; measured). The reader widens the estimate to the saved outlines
+when they poke out, and autorouter.text_check widens it to kicad-cli's drawing
+on this computer.
 
 Pen: the file's thickness, or KiCad's default w/8 when it is 0; bold text is
 drawn with w/5 whatever the file says. KiCad clamps the drawn pen to a quarter
@@ -37,6 +39,14 @@ the larger of the two.
 Not bounded: ``${VAR}`` references that cannot be expanded and ``@{...}`` text
 expressions (KiCad 9+), whose rendered text can be longer than the source.
 ``unbounded_reason`` says when a box cannot be trusted.
+
+Text that draws nothing (``draws_nothing``; KiCad 10.0.8's DRC shape,
+GetEffectiveShape, measured per character): in the stroke font, text made only
+of STROKE_BLANK. Python's whitespace is not the measure: KiCad's stroke font
+draws a glyph for CR, VT, FF, the separators U+001C-U+001F, NEL and U+1680. In
+outline fonts only tabs and line breaks are blank everywhere (a space draws in
+Marlett, and U+00A0 also in Wingdings and Webdings, of 48 fonts tried).
+Knocked-out text always draws its box, even empty.
 """
 
 from __future__ import annotations
@@ -64,6 +74,16 @@ M_X = 0.30                # x max(w, h), each side (measured 0.21)
 ITALIC = 0.25             # x h, each side (measured 0.18)
 TTF_ADV = 2.0             # x w per character for outline fonts without a render cache
 TAB_STOP = 4              # columns (and font widths) between tab stops
+
+# characters KiCad 10.0.8's stroke font draws nothing for (measured; see above)
+STROKE_BLANK = frozenset(" \t\n\x00\xa0\u2028\u2029\u202f\u205f\u3000\ufeff"
+                         + "".join(chr(c) for c in range(0x2000, 0x200C)))
+OUTLINE_BLANK = frozenset("\t\n")      # ... and any outline font
+
+
+def draws_nothing(text: str, ttf: bool = False, knockout: bool = False) -> bool:
+    """KiCad draws no copper for this (expanded) text."""
+    return not knockout and all(c in (OUTLINE_BLANK if ttf else STROKE_BLANK) for c in text)
 
 
 def advance(ch: str) -> float:
@@ -95,28 +115,65 @@ def line_width(line: str, w: float, ttf: bool = False) -> float:
 _VAR = re.compile(r"\$\{([^}]*)\}")
 
 
-def expand_vars(text: str, variables: dict[str, str]) -> tuple[str, list[str]]:
-    """Replace ${NAME} with known values; returns (text, unknown names).
+PAD_FUNCTIONS = ("SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS(", "PIN_NAME(")
 
-    Unknown variables stay as written. Their expansion may be longer than the
-    raw text, so a box built from it is not guaranteed to enclose the copper.
+
+def pad_value(token: str, pads: Optional[dict[str, tuple[str, str]]]) -> Optional[str]:
+    """A footprint's pad data, ``${NET_NAME(1)}`` and the like, as KiCad
+    10.0.8 shows it (measured with pcbnew): the pad number is the text between
+    the first '(' and the last ')', matched exactly against the numbers as
+    KiCad loads them (``kicad_pcb.pad_number``: an NPTH pad and a pad
+    written without copper have none); the first pad with it gives its net
+    as written in the file (escapes such as {slash} kept), the part after
+    the net's last '/' (SHORT_NET_NAME), or its pin function (PIN_NAME); a
+    pad with no net shows "". None where the reader cannot say: no such pad
+    (KiCad then looks further), no ')', or NET_CLASS (KiCad's merged
+    netclass name). ``pads``: number -> (net, pin function), first pad of
+    each number; None outside a footprint (KiCad leaves the token as written
+    there)."""
+    rest = token[token.index("(") + 1:]
+    if pads is None or ")" not in rest or token.startswith("NET_CLASS("):
+        return None
+    pad = pads.get(rest[:rest.rindex(")")])
+    if pad is None:
+        return None
+    net, pin = pad
+    if token.startswith("NET_NAME("):
+        return net
+    if token.startswith("SHORT_NET_NAME("):
+        return net.rsplit("/", 1)[-1]
+    return pin
+
+
+def expand_vars(text: str, variables: dict[str, Optional[str]],
+                pads: Optional[dict[str, tuple[str, str]]] = None) -> tuple[str, list[str]]:
+    """Replace each ${NAME} whose value is known; returns (text, unknown names).
+
+    Names match exactly, case included (KiCad 10.0.8, measured). A name whose
+    value is None is known to KiCad but not to the reader, so it stays, like
+    any name not in ``variables``. Values are taken as literal text: the
+    caller gives None for a value that itself holds a variable (KiCad expands
+    it in its own context: a field's ${LAYER} is the field's layer). Unknown
+    variables stay as written; their expansion may be longer than the raw
+    text, so a box built from it is not guaranteed to enclose the copper.
+    A pad's data (``pad_value``) comes before every name, as in KiCad (a
+    footprint's own names come first, and pad data is one of them).
     """
     unknown: list[str] = []
 
     def sub(m):
         k = m.group(1)
-        if k in variables:
-            return variables[k]
-        if k.upper() in variables:          # KiCad matches field names case-insensitively
-            return variables[k.upper()]
-        unknown.append(k)
-        return m.group(0)
-    for _ in range(4):      # nested references
-        new = _VAR.sub(sub, text)
-        if new == text:
-            break
-        text = new
-    return text, sorted(set(unknown))
+        v = pad_value(k, pads) if k.startswith(PAD_FUNCTIONS) else variables.get(k)
+        if v is None:
+            unknown.append(k)
+            return m.group(0)
+        return v
+    return _VAR.sub(sub, text), sorted(set(unknown))
+
+
+def literal(value: str) -> Optional[str]:
+    """The value if it holds no variable or text expression, else None."""
+    return None if ("${" in value or "@{" in value) else value
 
 
 def unbounded_reason(text: str) -> Optional[str]:
@@ -141,9 +198,9 @@ def text_box(text: str, pos: Pt, angle: float, w: int, h: int, thickness: int,
              line_spacing: float = 1.0, ttf: bool = False) -> Optional[RPoly]:
     """Rotated rectangle enclosing the copper of a text item, or None if the
     text draws nothing. ``w``, ``h``: font width and height (nm)."""
-    lines = text.split("\n")
-    if not knockout and not any(ln.strip() for ln in lines):
+    if draws_nothing(text, ttf, knockout):
         return None
+    lines = text.split("\n")
     pen = pen_width(w, thickness, bold)
     width = max(line_width(ln, w, ttf) for ln in lines)
     block = CAP * h + (len(lines) - 1) * LINE_PITCH * max(line_spacing, 1.0) * h

@@ -8,7 +8,8 @@ import tempfile
 import unittest
 
 from tests import ROOT  # noqa: F401
-from autorouter.__main__ import main, open_board
+from autorouter.__main__ import main
+from autorouter.load import open_board
 from autorouter.io.kicad_pcb import MIN_VERSION, board_version
 
 DEMOS = r"C:\Program Files\KiCad\10.0\share\kicad\demos"
@@ -60,7 +61,8 @@ class StrictTests(unittest.TestCase):
             p = os.path.join(d, "w.kicad_pcb")
             with open(SYNTHETIC, encoding="utf-8") as f:
                 text = f.read().rstrip()
-            text = text[:-1] + ('\t(gr_text "${NOT_A_VARIABLE}" (at 10 10 0) (layer "F.Cu") '
+            # copper text showing the project's name: its copper changes with the file's name
+            text = text[:-1] + ('\t(gr_text "${PROJECTNAME}" (at 10 10 0) (layer "F.Cu") '
                                 '(uuid "bbbbbbbb-0000-0000-0000-000000000001") '
                                 '(effects (font (size 1 1) (thickness 0.15))))\n)\n')
             with open(p, "w", encoding="utf-8", newline="") as f:
@@ -68,7 +70,7 @@ class StrictTests(unittest.TestCase):
             shutil.copyfile(os.path.splitext(SYNTHETIC)[0] + ".kicad_pro", os.path.join(d, "w.kicad_pro"))
             code, out, err = self.run_info(p)
             self.assertEqual(code, 0)
-            self.assertIn("warning:", out)
+            self.assertIn("warning: copper text '${PROJECTNAME}' shows ${PROJECTNAME}", out)
             code, out, err = self.run_info(p, "--strict")
             self.assertEqual(code, 2)
             self.assertIn("board 1", err)

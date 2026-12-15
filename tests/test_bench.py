@@ -54,5 +54,29 @@ class NetTests(unittest.TestCase):
         self.assertEqual(bench.item_nets(idx, {"uuid": "nope"}), set())
 
 
+class TextBoardTests(unittest.TestCase):
+    def test_text_added(self):
+        """with_text adds, on the footprint with the most pads with a net, a
+        label per pad number showing its net, and below it a knocked-out
+        label, a text box and two texts the reader cannot work out."""
+        import json
+        from autorouter.io.kicad_pcb import read_board
+        with open(os.path.join(ROOT, "tests", "fixtures", "synthetic", "synthetic.kicad_pcb"), encoding="utf-8") as f:
+            text = f.read()
+        before, _ = read_board(text)
+        after, _ = read_board(bench.with_text(text), project_vars=json.loads(bench.with_project("{}"))["text_variables"])
+        old = {g.uuid for g in before.graphics}
+        added = [g for g in after.graphics if g.kind in ("text", "textbox") and g.uuid not in old]
+        self.assertTrue(all(g.needs_drawing for g in added))
+        labels = [g for g in added if g.footprint]
+        self.assertEqual(len({g.footprint for g in labels}), 1)
+        nets = {p.net for p in after.pads if p.footprint == labels[0].footprint and p.net}
+        self.assertEqual({g.text for g in labels}, nets)
+        self.assertEqual(sorted(g.text for g in added if not g.string_known),
+                         ["${AR_LONG}", "${U1:VALUE}", "${U1:VALUE} on F.Cu"])
+        self.assertEqual(sum(g.knockout for g in added), 1)
+        self.assertEqual(sum(g.kind == "textbox" for g in added), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

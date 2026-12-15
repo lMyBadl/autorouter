@@ -2,13 +2,16 @@
 
     python bench/bench.py prepare                 # copy + upgrade demo boards
     python bench/bench.py run [--engines original,roundtrip] [--boards a,b]
+    python bench/bench.py text [--boards a,b]     # copper text check on boards with text added
 
 Engines available now:
   original   the board's own (human) routing: the bar for "good"
   roundtrip  original routing re-emitted by our writer (checks the writer)
 Later milestones add: native, freerouting.
 
-Results go to bench/out/results.md and results.json.
+Results go to bench/out/results.md and results.json; `text` writes
+bench/out/text.md and text.json. Run `text` with KiCad's Python to check
+each text against its own obstacle (pcbnew), not just against all of them.
 """
 
 from __future__ import annotations
@@ -17,11 +20,13 @@ import argparse
 import concurrent.futures as cf
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
 import time
 import tomllib
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -30,10 +35,20 @@ sys.path.insert(0, ROOT)
 from autorouter import kicad_cli                                  # noqa: E402
 from autorouter.io.kicad_dru import DruError, load_dru             # noqa: E402
 from autorouter.io.kicad_pcb import add_routing, read_board, strip_routing  # noqa: E402
+from autorouter.io.sexpr import parse                              # noqa: E402
 from autorouter.io.kicad_pro import load_project                   # noqa: E402
+from autorouter.load import load_checked                           # noqa: E402
 from autorouter.metrics import (demand_nets, feasibility_bound, flashing_cost, via_stats,  # noqa: E402
                                 wirelength)
 from autorouter.rules import Rules                                 # noqa: E402
+from autorouter.geometry import Capsule, signed_dist_point_shape    # noqa: E402
+from autorouter.text_check import _Holder, plot_copper_text         # noqa: E402
+
+try:                                  # KiCad's Python only; its messages go to stderr, not a dialog
+    from tests.kicad_python import import_pcbnew
+    pcbnew = import_pcbnew()
+except ImportError:
+    pcbnew = None
 
 BOARDS = os.path.join(HERE, "boards")
 OUT = os.path.join(HERE, "out")
@@ -180,6 +195,7 @@ def engine_original(src_pcb: str, stripped_text: str) -> str:
 
 
 def engine_roundtrip(src_pcb: str, stripped_text: str) -> str:
+    # the raw reader: only the board's tracks and vias are used, to check the writer
     board, _ = read_board(_read(src_pcb), src_pcb)
     tracks = [t for t in board.tracks if not t.locked]
     vias = [v for v in board.vias if not v.locked]
@@ -199,7 +215,11 @@ def bench_board(name: str, engines: list[str], cfg, pool) -> list[dict]:
     stripped = os.path.join(out_dir, "stripped.kicad_pcb")
     _write_board(stripped, stripped_text, src)
 
-    sboard, _ = read_board(stripped_text, stripped)
+    # The board the engines route, as the router sees it: copper text checked
+    # against KiCad's drawing (autorouter.load), arcs at the project's max_error.
+    t0 = time.time()
+    sboard = load_checked(stripped)
+    load_s = time.time() - t0
     proj = load_project(src)
     dru = load_dru(src)
     rules = Rules(sboard, proj, dru)
@@ -224,6 +244,7 @@ def bench_board(name: str, engines: list[str], cfg, pool) -> list[dict]:
     for eng, (p, text, rt, fut) in routed.items():
         rep = fut.result()
         d = diff_drc(base, rep, allow)
+        # routed copper for the metrics below (no obstacles involved): the raw reader
         rboard, _ = read_board(text, p)
         index = item_index(rboard)
         incomplete = {n for u in rep["unconnected_items"] for i in u["items"] for n in item_nets(index, i)}
@@ -247,10 +268,177 @@ def bench_board(name: str, engines: list[str], cfg, pool) -> list[dict]:
                             "plane_layers": feas.plane_layers, "demand_nets": feas.demand_nets,
                             "seconds": round(feas_s, 2)},
             "route_seconds": round(rt, 2),
+            "load": {"seconds": round(load_s, 2), "text_runs": sboard.text_runs},
             "dru_messages": dru.messages, "project_warnings": proj.warnings,
-            "board_warnings": sboard.warnings,
+            "board_warnings": sboard.warnings, "board_notes": sboard.notes,
         })
     return results
+
+
+# ----------------------------------------------------------------- copper text
+
+_AR_LONG = "${PROJECTNAME} / ${PROJECTNAME} / ${PROJECTNAME}"
+
+
+def with_text(text: str) -> str:
+    """The board with copper text added that only KiCad's drawing can check
+    (no demo board has any copper text): on the footprint with the most
+    pads that have a net, a label per pad number showing its net (Arial, at
+    the pad, 1.5 mm off it); below the footprint, on its layer, a
+    knocked-out label showing the project's name and revision, two stroke
+    texts the reader cannot work out (a cross-reference to the footprint's
+    value, and a project variable that holds others: AR_LONG, see
+    with_project, which KiCad draws longer than the reader's estimate), and
+    well clear of them (its estimate is wide: its text may overflow) an
+    Arial text box showing the same cross-reference."""
+    root = parse(text)
+    fp = max(root.nodes("footprint"), key=lambda f: sum(1 for p in f.nodes("pad") if p.get("net") is not None))
+    layer = str(fp.value("layer"))
+    mirror = " mirror" if layer == "B.Cu" else ""
+    ref = next(str(c.atoms()[1]) for c in fp.nodes("property") if c.atoms()[:1] == ["Reference"])
+    ids = (str(uuid.uuid5(uuid.NAMESPACE_URL, f"autorouter/bench/text/{k}")) for k in range(10_000))
+    font = '(font (face "Arial") (size {0} {0}) (thickness 0.1))'
+    labels, seen = [], set()
+    for p in fp.nodes("pad"):
+        num = str(p.atoms()[0])
+        if p.get("net") is None or num in seen:
+            continue
+        seen.add(num)
+        x, y = (float(v) for v in p.get("at").atoms()[:2])
+        labels.append(f'\t\t(fp_text user "${{NET_NAME({num})}}" (at {x:g} {y - 1.5:g} 90) (layer "{layer}") '
+                      f'(uuid "{next(ids)}") (effects {font.format(0.6)} (justify left{mirror})))\n')
+    fx, fy = (float(v) for v in fp.get("at").atoms()[:2])
+    just = f" (justify{mirror})" if mirror else ""
+    board = [
+        f'(gr_text "${{PROJECTNAME}} rev ${{REVISION}}" (at {fx:g} {fy + 14:g} 0) (layer "{layer}" knockout) '
+        f'(uuid "{next(ids)}") (effects {font.format(1.5)}{just}))',
+        f'(gr_text "${{{ref}:VALUE}}" (at {fx:g} {fy + 18:g} 0) (layer "{layer}") (uuid "{next(ids)}") '
+        f'(effects (font (size 1 1) (thickness 0.15)){just}))',
+        f'(gr_text "${{AR_LONG}}" (at {fx:g} {fy + 21:g} 0) (layer "{layer}") (uuid "{next(ids)}") '
+        f'(effects (font (size 1 1) (thickness 0.15)){just}))',
+        f'(gr_text_box "${{{ref}:VALUE}} on ${{LAYER}}" (start {fx - 8:g} {fy + 45:g}) (end {fx + 8:g} {fy + 51:g}) '
+        f'(margins 1 1 1 1) (layer "{layer}") (uuid "{next(ids)}") (effects {font.format(1)} '
+        f'(justify left{mirror})) (border yes) (stroke (width 0.1) (type solid)))',
+    ]
+    s, e = fp.span
+    fp_text = text[s:e - 1].rstrip() + "\n" + "".join(labels) + "\t)"
+    out = text[:s] + fp_text + text[e:]
+    close = out.rstrip().rindex(")")
+    return out[:close] + "".join(f"\t{b}\n" for b in board) + out[close:]
+
+
+def with_project(pro_text: str) -> str:
+    """The project with AR_LONG added: a text variable that holds others."""
+    data = json.loads(pro_text)
+    data.setdefault("text_variables", {})["AR_LONG"] = _AR_LONG
+    return json.dumps(data, indent=2)
+
+
+def _drc_points(item, layer) -> list:
+    """DRC's own shape of a text (pcbnew's GetEffectiveShape): its corners
+    (as polygons inside it by at most 5 nm) and points every 20 um along
+    its edges."""
+    ps = pcbnew.SHAPE_POLY_SET()
+    item.GetEffectiveShape(layer).TransformToPolygon(ps, 5, pcbnew.ERROR_INSIDE)
+    pts = []
+    for i in range(ps.OutlineCount()):
+        o = ps.COutline(i)
+        ring = [(o.CPoint(j).x, o.CPoint(j).y) for j in range(o.PointCount())]
+        for (x0, y0), (x1, y1) in zip(ring, ring[1:] + ring[:1]):
+            n = max(1, int(math.hypot(x1 - x0, y1 - y0) // 20_000))
+            pts += [(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n) for k in range(n)]
+    return pts
+
+
+def own_shapes(path: str, texts: list) -> dict:
+    """Each copper text against its own obstacle, matched by uuid: how many
+    texts pcbnew draws something for ("texts"), how many of those DRC's
+    shape reaches beyond their own obstacle ("not_own"; "worst_nm": the
+    farthest, 0 if none; "no item" if a text has none of its own), and
+    how many share their uuid with another text ("shared": those are held
+    to their uuid's obstacles together). None without pcbnew. A point a
+    convex part of the obstacle holds is in it (_Holder, quick); the others
+    are measured against the whole obstacle."""
+    if pcbnew is None:
+        return None
+    ours: dict = {}
+    for g in texts:
+        ours.setdefault(g.uuid, []).append(g)
+    kb = pcbnew.LoadBoard(os.path.abspath(path))
+    items = list(kb.GetDrawings())
+    for fp in kb.GetFootprints():
+        items += list(fp.GraphicalItems()) + list(fp.GetFields())
+    seen = not_own = shared = 0
+    worst = 0.0
+    for it in items:
+        layer = it.GetLayer()
+        if not isinstance(it, (pcbnew.PCB_TEXT, pcbnew.PCB_TEXTBOX)) or not pcbnew.IsCopperLayer(layer):
+            continue
+        if isinstance(it, pcbnew.PCB_TEXT) and not it.IsVisible():
+            continue
+        pts = _drc_points(it, layer)
+        if not pts:
+            continue
+        mine = ours.get(it.m_Uuid.AsString(), [])
+        shared += len(mine) > 1
+        h = _Holder(g.shape for g in mine)
+        out = [q for q in pts if not h.holds(Capsule(q, q, 0))]
+        d = max((min(signed_dist_point_shape(q, g.shape) for g in mine) if mine else math.inf for q in out),
+                default=0.0)
+        worst = max(worst, d)
+        not_own += d > 0
+        seen += 1
+    del kb
+    return {"texts": seen, "not_own": not_own, "shared": shared,
+            "worst_nm": round(worst) if worst != math.inf else "no item"}
+
+
+def bench_text(name: str) -> dict:
+    """Copper text check on the board with text added (with_text): how
+    long it takes, how many kicad-cli runs, whether the obstacles hold
+    KiCad's drawing of every copper text in place, to the nanometre, and
+    (with pcbnew) whether each text's own obstacle holds DRC's shape of
+    that text."""
+    src = os.path.join(BOARDS, name, name + ".kicad_pcb")
+    p = os.path.join(OUT, name, "text.kicad_pcb")
+    _write_board(p, with_text(_read(src)), src)
+    pro = os.path.splitext(src)[0] + ".kicad_pro"
+    with open(os.path.splitext(p)[0] + ".kicad_pro", "w", encoding="utf-8") as f:
+        f.write(with_project(_read(pro) if os.path.exists(pro) else "{}"))
+    t0 = time.time()
+    b = load_checked(p)
+    secs = time.time() - t0
+    texts = [g for g in b.graphics if g.kind in ("text", "textbox") and g.src >= 0]
+    layers = sorted({g.layer for g in texts}, key=b.copper_names.index)
+    plot = plot_copper_text(p, layers)
+    outlines = unheld = 0
+    for ln in layers:
+        h = _Holder(g.shape for g in texts if g.layer == ln)
+        for c in plot.outlines[ln]:
+            outlines += 1
+            unheld += not all(h.holds(q) for q in c)
+    return {"board": name, "copper_texts": len(texts), "drawn": sum(g.needs_drawing for g in texts),
+            "unknown": sum(not g.string_known for g in texts), "blank": len(b.blank_texts),
+            "runs": b.text_runs, "seconds": round(secs, 2), "outlines": outlines, "unheld": unheld,
+            "own": own_shapes(p, texts),
+            "widened": sorted(w.split(": KiCad")[0] for w in b.warnings if "beyond the router's estimate" in w),
+            "warnings": len(b.warnings)}
+
+
+def write_text_report(rows: list[dict]):
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "text.json"), "w", encoding="utf-8") as f:
+        json.dump(rows, f, indent=1)
+    lines = ["| board | copper texts | drawn by KiCad | not worked out | kicad-cli runs | seconds | "
+             "outlines in place | held | each by its own text | widened |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        lines.append(f"| {r['board']} | {r['copper_texts']} | {r['drawn']} | {r['unknown']} | {r['runs']} | "
+                     f"{r['seconds']} | {r['outlines']} | {'all' if not r['unheld'] else 'NO: ' + str(r['unheld'])} | "
+                     f"{_fmt_own(r['own'])} | {len(r['widened'])} |")
+    with open(os.path.join(OUT, "text.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
 
 
 def write_report(rows: list[dict]):
@@ -276,6 +464,9 @@ def write_report(rows: list[dict]):
              for r in rows if r["engine"] == "original" and r["flashing"]["conditional"]]
     notes = ["", "Remove-unused-layers pads and vias, (item, layer) pairs (docs/design.md, Flashing): "
              + ("; ".join(flash) or "none on these boards"),
+             "", "Copper text checked against kicad-cli's drawing on loading (runs, seconds to load): " + "; ".join(
+                 f"{r['board']}: {r['load']['text_runs']}, {r['load']['seconds']} s"
+                 for r in rows if r["engine"] == rows[0]["engine"]),
              "", "Plane layers excluded from cut capacity: " + "; ".join(
         f"{r['board']}: {', '.join(r['feasibility']['plane_layers']) or 'none'}"
         for r in rows if r["engine"] == rows[0]["engine"])]
@@ -284,13 +475,20 @@ def write_report(rows: list[dict]):
     print("\n".join(lines + notes))
 
 
+def _fmt_own(own) -> str:
+    if own is None:
+        return "not checked (needs pcbnew)"
+    s = f"all {own['texts']}" if not own["not_own"] else f"NO: {own['not_own']} of {own['texts']}"
+    return s + (f" ({own['shared']} sharing a uuid)" if own["shared"] else "")
+
+
 def _fmt_types(d: dict) -> str:
     return "(" + ", ".join(f"{k}: {v}" for k, v in d.items()) + ")" if d else ""
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["prepare", "run"])
+    ap.add_argument("cmd", choices=["prepare", "run", "text"])
     ap.add_argument("--engines", default="original,roundtrip")
     ap.add_argument("--boards", default="")
     a = ap.parse_args(argv)
@@ -304,6 +502,13 @@ def main(argv=None):
         if a.cmd == "prepare":
             prepare(cfg, boards)
             return 0
+        if a.cmd == "text":
+            rows = []
+            for b in boards:
+                rows.append(bench_text(b))
+                print(f"{b}: {rows[-1]['seconds']}s, {rows[-1]['runs']} runs", flush=True)
+            write_text_report(rows)
+            return 0 if all(not r["unheld"] and not (r["own"] or {}).get("not_own") for r in rows) else 1
     except kicad_cli.KicadCliError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

@@ -17,6 +17,7 @@ class CopperLayer:
     name: str
     kind: str           # signal / power / mixed / jumper
     order: int = 0      # 0 = top ... n-1 = bottom
+    label: str = ""     # the user's name for it (KiCad shows it for ${LAYER}); "" = name
 
 
 @dataclass
@@ -24,6 +25,7 @@ class Drill:
     w: int              # == h for round holes
     h: int
     plated: bool
+    oblong: bool = False    # written (drill oval ...): KiCad's oblong drill shape, even when w == h
 
     @property
     def round(self) -> bool:
@@ -33,15 +35,16 @@ class Drill:
 @dataclass
 class Pad:
     footprint: str              # reference designator, e.g. "U3"
-    number: str
+    number: str                 # as KiCad loads it: "" for NPTH and copperless pads (kicad_pcb.pad_number)
     kind: str                   # smd / thru_hole / np_thru_hole / connect
     net: Optional[str]
     pos: Pt                     # absolute hole/anchor position
     angle: float                # absolute orientation (already includes the footprint's)
-    layers: list[str]           # copper layers where KiCad flashes copper now
+    layers: list[str]           # copper layers where KiCad flashes copper now (kicad_pcb.pad_copper)
     shapes: dict[str, Shape]    # copper layer -> absolute shape (for every span layer)
     drill: Optional[Drill] = None
     local_clearance: Optional[int] = None   # pad override, else footprint override
+    pad_clearance: Optional[int] = None     # the pad's own override alone (0: written 0)
     die_length: int = 0
     zone_connect: Optional[int] = None      # 0 none, 1 thermal, 2 solid, 3 tht thermal
     uuid: str = ""
@@ -53,6 +56,26 @@ class Pad:
     heatsink: bool = False                  # KiCad heatsink property (flashing ignores it)
     start_end_only: bool = False            # not valid on pads in KiCad 10.0.8 (warned)
     machined: tuple[str, ...] = ()          # KiCad 10 backdrill / post-machining nodes (warned)
+    # Identity. References repeat (KiCad's tinytapeout demo has 130 footprints
+    # named STITCH1), numbers repeat within a footprint, and uuids can repeat
+    # (Feather J1), so a pad is its footprint's position in the file, its
+    # number, and which pad of that number it is in the footprint.
+    fp_index: int = -1
+    occurrence: int = 0
+    # How far ``shapes`` may reach beyond the pad's true copper (nm): curved
+    # pieces of custom pads are chords grown by their sag; None: not known
+    # (a shape read as its bounding rectangle).
+    excess: Optional[int] = 0
+    # KiCad's PAD::IsOnCopperLayer, which decides whether another item's
+    # clearance override applies against this pad (Rules.copper_item). False
+    # for an NPTH pad with a layer that has no ring (kicad_pcb.npth_copper_item)
+    # even where it has copper, and for a pad written with no copper layer.
+    copper_item: bool = True
+    # KiCad's DRC takes the hole as a board edge, kept the edge clearance from
+    # copper (Rules.edge_clearance): an NPTH pad whose drill, as KiCad stores
+    # it, is not as wide as high (kicad_pcb.npth_hole_is_edge). The edge is
+    # the hole (hole_shape).
+    hole_is_edge: bool = False
 
     def __post_init__(self):
         if not self.span_layers:
@@ -73,8 +96,17 @@ class Pad:
         return Capsule(place((0, -d), self.pos, self.angle), place((0, d), self.pos, self.angle), w // 2)
 
     @property
+    def key(self) -> tuple[int, str, int]:
+        """Unique per pad on a board (see fp_index)."""
+        return (self.fp_index, self.number, self.occurrence)
+
+    @property
     def ident(self) -> str:
-        return f"{self.footprint}-{self.number}"
+        """For messages: reference, number and where the pad is, as a user
+        finds it in the editor ("U3 pad 1 at (12.70, 30.48) mm"). Not an
+        identity: two pads may share all three; ``key`` tells them apart."""
+        ref = self.footprint or "(no reference)"
+        return f"{ref} pad {self.number or '(no number)'} at ({self.pos[0] / 1e6:.2f}, {self.pos[1] / 1e6:.2f}) mm"
 
 
 @dataclass
@@ -87,6 +119,15 @@ class Track:
     locked: bool = False
     uuid: str = ""
     mid: Optional[Pt] = None    # set for arcs
+    # Source text of children the model does not interpret (fields of a later
+    # KiCad, for instance). Copied back verbatim, and only onto an unchanged
+    # item: see Via.extra.
+    extra: tuple[str, ...] = ()
+    read_as: Optional[tuple] = field(default=None, repr=False, compare=False)
+
+    def modeled(self) -> tuple:
+        """What the writer writes from the model (all but the uuid)."""
+        return (self.start, self.end, self.mid, self.width, self.layer, self.net, self.locked)
 
 
 @dataclass
@@ -109,8 +150,12 @@ class Via:
     # Source text of the via's children the model does not interpret (capping,
     # covering, plugging, filling, free, teardrops, padstack, machining). The
     # writer copies them verbatim, so a round trip loses nothing; `sizes` and
-    # `machined` are read from them and are not written back separately.
+    # `machined` are read from them and are not written back separately. Some
+    # depend on the rest (a padstack repeats the size per layer), so the writer
+    # copies them only onto a via whose modeled fields are still those it was
+    # read with (`read_as`), and refuses to write a changed via that has them.
     extra: tuple[str, ...] = ()
+    read_as: Optional[tuple] = field(default=None, repr=False, compare=False)
 
     def size_on(self, layer: str) -> int:
         return self.sizes.get(layer, self.size)
@@ -118,6 +163,13 @@ class Via:
     @property
     def max_size(self) -> int:
         return max([self.size, *self.sizes.values()])
+
+    def modeled(self) -> tuple:
+        """What the writer writes from the model, plus what it reads from
+        ``extra`` (all but the uuid and the derived ``flashed``)."""
+        return (self.pos, self.size, self.drill, self.layers, self.net, self.locked,
+                self.via_type, tuple(sorted(self.sizes.items())), self.remove_unused_layers,
+                self.keep_end_layers, self.zone_layers, self.start_end_only, self.machined)
 
 
 @dataclass
@@ -176,7 +228,9 @@ class CopperGraphic:
     """Copper that is neither pad, track nor zone: shapes and text on copper layers.
 
     ``shape`` always contains the true copper (arcs widened by their chord
-    error; text by a box that encloses every glyph), so it is safe as an obstacle.
+    error; text by a box that encloses every glyph), so it is safe as an
+    obstacle. ``excess`` says how far it may reach beyond the true copper:
+    twice the chord error for curves, None (not known) for text.
     """
     kind: str                   # line / arc / circle / rect / poly / curve / text / textbox
     layer: str
@@ -185,6 +239,39 @@ class CopperGraphic:
     footprint: Optional[str] = None
     exact: bool = True          # False when the shape is an enclosing approximation
     uuid: str = ""
+    font: str = ""              # text: the outline font's face name; "" for KiCad's stroke font
+    knockout: bool = False      # text: drawn as a filled box with the glyphs cut out
+    text: str = ""              # text: what it says (variables expanded), for messages
+    src: int = -1               # text: offset of its node in the file read (text_check finds it by this)
+    # text: reader warnings that only say the obstacle is unverified (an
+    # unexpanded variable, no saved outlines); text_check draws such text and
+    # removes them once KiCad's drawing has checked it
+    unchecked: tuple[str, ...] = ()
+    excess: Optional[int] = 0   # how far ``shape`` may reach beyond the copper; None: not known
+
+    def __post_init__(self):
+        if self.kind in ("text", "textbox"):
+            self.excess = None          # an estimate, or KiCad's drawing's hull: not known
+
+    @property
+    def plots_as_regions(self) -> bool:
+        """KiCad draws this text as filled outlines (outline font, or knocked
+        out), whose extent depends on the fonts of the computer drawing it.
+        Stroke-font text is drawn as lines from KiCad's own font."""
+        return self.kind in ("text", "textbox") and (bool(self.font) or self.knockout)
+
+    @property
+    def string_known(self) -> bool:
+        """Text: the reader worked out the string KiCad shows (no variable or
+        text expression is left in it)."""
+        return "${" not in self.text and "@{" not in self.text
+
+    @property
+    def needs_drawing(self) -> bool:
+        """Text whose obstacle only KiCad's drawing can confirm: it plots as
+        regions, or the reader's estimate carries a caveat (a variable it
+        could not expand, no saved outlines to compare)."""
+        return self.kind in ("text", "textbox") and (self.plots_as_regions or bool(self.unchecked))
 
 
 @dataclass
@@ -211,10 +298,18 @@ class Board:
     zones: list[Zone] = field(default_factory=list)
     edges: list[EdgeShape] = field(default_factory=list)
     graphics: list[CopperGraphic] = field(default_factory=list)
+    # copper text the reader found to draw nothing (offsets of its nodes in the
+    # file read): read, and no obstacle (text_bounds.draws_nothing)
+    blank_texts: list[int] = field(default_factory=list)
     nets: list[str] = field(default_factory=list)       # sorted, without ""
     max_error: int = 5000
     thickness: int = 1_600_000
     warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)      # caveats; --strict does not count them
+    source_sha1: str = ""       # of the file text read: text_check reads the same file again
+    shown_path: str = ""        # the path text variables show (${FILENAME}, ${FILEPATH}); "" = path
+    text_checked: bool = False  # copper text checked against KiCad's drawing (autorouter.load)
+    text_runs: int = 0          # kicad-cli runs the check took
 
     @property
     def copper_names(self) -> list[str]:

@@ -8,43 +8,15 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import os
-import shutil
 import sys
-import tempfile
 
 from . import kicad_cli
 from .io.kicad_dru import DruError, load_dru
-from .io.kicad_pcb import MIN_VERSION, board_version, load_board
 from .io.kicad_pro import load_project
+from .load import open_board
 from .metrics import feasibility_bound
 from .rules import Rules
-
-
-@contextlib.contextmanager
-def open_board(path: str):
-    """Yield (board, path to read the project and rules from).
-
-    A board whose header says it is older than KiCad 10's format is upgraded
-    on a copy in a temporary folder (with its project and rules files), which
-    is removed afterwards. Anything else is read as it is.
-    """
-    version = board_version(path)
-    if version is None or version >= MIN_VERSION:
-        yield load_board(path), path
-        return
-    with tempfile.TemporaryDirectory(prefix="autorouter-") as tmp:
-        stem = os.path.splitext(os.path.basename(path))[0]
-        copy = os.path.join(tmp, stem + ".kicad_pcb")
-        shutil.copyfile(path, copy)
-        for ext in (".kicad_pro", ".kicad_dru"):
-            src = os.path.splitext(path)[0] + ext
-            if os.path.exists(src):
-                shutil.copyfile(src, os.path.join(tmp, stem + ext))
-        kicad_cli.upgrade(copy)
-        print(f"note: board format {version} upgraded to {board_version(copy)} on a temporary copy")
-        yield load_board(copy), copy
 
 
 def cmd_info(a) -> int:
@@ -83,6 +55,8 @@ def _info(a, board, path) -> int:
         print(f"  diff pairs: {len(rules.diff_pairs) // 2}")
     for w in board.warnings + proj.warnings:
         print(f"  warning: {w}")
+    for n in board.notes:
+        print(f"  note: {n}")
     for lvl, msg in dru.messages:
         print(f"  {lvl}: {msg}")
     feas = feasibility_bound(board, rules)

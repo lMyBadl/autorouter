@@ -11,8 +11,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
-from .geometry import (Capsule, RPoly, chain_segments_ex, line_intervals_in_polys, mst_length,
-                       oct_dist, point_in_poly, poly_area)
+from .geometry import (Capsule, arc_points_ex, chain_segments_ex, line_intervals_in_polys,
+                       mst_length, oct_dist, point_in_poly, poly_area)
 from .model import Board, Track
 from .rules import Rules
 
@@ -158,7 +158,7 @@ def demand_nets(board: Board, rules: Rules, skip_netclasses: Iterable[str] = ())
     zn = board.zone_nets()
     out = []
     for net, pads in board.pads_by_net().items():
-        if len({p.ident for p in pads}) < 2 or net in zn:
+        if len({p.key for p in pads}) < 2 or net in zn:
             continue
         nc = rules.netclass(net)
         if skip & set(nc.members or (nc.name,)):
@@ -206,41 +206,67 @@ def line_capacity(axis: int, c: float, loops, obstacles, keepouts, edge_gap: int
     return cap
 
 
+_ROUND = 2       # nm: coordinates and radii are rounded to whole nanometres
+
+
+def track_prims(t: Track, max_error: int) -> tuple[list[Capsule], int]:
+    """A track's copper as capsules, and how far they may reach beyond it:
+    a segment is exact; an arc is its chords, which lie up to one sag inside
+    the arc, at the track's half width."""
+    if t.mid is None:
+        return [Capsule(t.start, t.end, t.width // 2)], 0
+    pts, sag = arc_points_ex(t.start, t.mid, t.end, max_error)
+    return [Capsule(a, b, t.width // 2) for a, b in zip(pts, pts[1:])], sag
+
+
 def layer_obstacles(board: Board, rules: Rules, layers: list[str], cmin: int) -> dict[str, list]:
-    """Fixed obstacles per layer as (primitive, gap): pad copper and copper
-    graphics (gap cmin), bare holes and holes on layers a pad doesn't flash
-    (gap = minimum hole clearance), locked tracks (gap cmin)."""
+    """Fixed obstacles per layer as (primitive, gap) for the feasibility
+    bound: pad copper and copper graphics (gap cmin), bare holes and holes on
+    layers a pad doesn't flash (gap = minimum hole clearance), locked tracks
+    and vias (gap cmin).
+
+    The bound needs capacity over-estimated, so no obstacle may block more of
+    a line than its true copper grown by its gap. A shape that may reach
+    ``excess`` beyond its copper (curves as chords; see Pad.excess and
+    CopperGraphic.excess) blocks with its gap reduced by that much, and is
+    left out when the gap is smaller; copper whose excess is not known (text,
+    whose obstacle is an estimate) is left out. Leaving copper out only
+    raises capacity."""
     hole_gap = rules.br.min_hole_clearance
     obst: dict[str, list] = {l: [] for l in layers}
+
+    def add(l: str, prims, gap: int, excess: Optional[int]):
+        if excess is None or l not in obst:
+            return
+        g = gap - excess - _ROUND
+        if g >= 0:
+            obst[l].extend((prim, g) for prim in prims)
     for p in board.pads:
         for l in p.layers:
-            if l in obst:
-                obst[l].extend((prim, cmin) for prim in p.shapes[l])
+            add(l, p.shapes[l], cmin, p.excess)
         if p.drill is not None:
             hole = p.hole_shape()
             for l in layers:
                 if l not in p.layers:
-                    obst[l].append((hole, hole_gap))
+                    add(l, [hole], hole_gap, 0)
     for g in board.graphics:
-        if g.layer in obst:
-            obst[g.layer].extend((prim, cmin) for prim in g.shape)
+        add(g.layer, g.shape, cmin, g.excess)
     for t in board.tracks:
-        if t.locked and t.layer in obst:
-            obst[t.layer].append((Capsule(t.start, t.end, t.width // 2), cmin))
+        if t.locked:
+            prims, sag = track_prims(t, board.max_error)
+            add(t.layer, prims, cmin, sag)
     for v in board.vias:
         if v.locked:
             for l in board.span(*v.layers):
-                if l not in obst:
-                    continue
                 if v.flashed is None or l in v.flashed:
-                    obst[l].append((Capsule(v.pos, v.pos, v.size_on(l) // 2), cmin))
+                    add(l, [Capsule(v.pos, v.pos, v.size_on(l) // 2)], cmin, 0)
                 else:
-                    obst[l].append((Capsule(v.pos, v.pos, v.drill // 2), hole_gap))
+                    add(l, [Capsule(v.pos, v.pos, v.drill // 2)], hole_gap, 0)
     return obst
 
 
 def fixed_copper_bboxes(board: Board) -> dict[str, list[tuple]]:
-    """Per net, bounding boxes of copper that stays put during routing."""
+    """Per net, boxes holding the copper that stays put during routing."""
     out: dict[str, list[tuple]] = {}
     for p in board.pads:
         if p.net:
@@ -250,10 +276,11 @@ def fixed_copper_bboxes(board: Board) -> dict[str, list[tuple]]:
             out.setdefault(g.net, []).extend(prim.bbox() for prim in g.shape)
     for t in board.tracks:
         if t.locked and t.net:
-            out.setdefault(t.net, []).append(Capsule(t.start, t.end, t.width // 2).bbox())
+            prims, sag = track_prims(t, board.max_error)
+            out.setdefault(t.net, []).extend(Capsule(c.a, c.b, c.r + sag + 1).bbox() for c in prims)
     for v in board.vias:
         if v.locked and v.net:
-            out.setdefault(v.net, []).append(Capsule(v.pos, v.pos, v.max_size // 2).bbox())
+            out.setdefault(v.net, []).append(Capsule(v.pos, v.pos, v.max_size // 2 + 1).bbox())
     return out
 
 
@@ -265,7 +292,8 @@ def feasibility_bound(board: Board, rules: Rules, step: int = 1_000_000,
     Claim, when a cut reports demand > capacity: no legal routing completes the
     demand nets on the counted layers. Demand uses each net's narrowest
     DRC-legal width and the smallest clearance any pair can have; capacity is
-    over-estimated (relaxation), so the claim holds for every router. Layers in
+    over-estimated (relaxation; no obstacle blocks more than its copper does,
+    see layer_obstacles), so the claim holds for every router. Layers in
     ``planes`` are not counted, so the claim is "with the plane layers kept free
     of signal tracks". Nets with a zone (fanned out to planes) and skipped
     netclasses are not demand.
