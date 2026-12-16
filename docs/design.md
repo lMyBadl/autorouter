@@ -9,28 +9,41 @@ measured with KiCad 10.0.8 (kicad-cli DRC or pcbnew), unless it says otherwise.
 
 ### Which clearance applies (`autorouter/rules.py`)
 
-1. If either item is a pad with a clearance override (its own, else its
-   footprint's; 0 means none, and a pad's own 0 hides the footprint's), use the
-   larger override, floored at the board minimum. Netclasses and custom rules
-   are not consulted.
-2. Else the last matching custom rule, even below the board minimum.
-3. Else the larger of the two items' netclass clearances (a zone's own
+1. A pad's clearance override (its own, else its footprint's; 0 means none,
+   and a pad's own 0 hides the footprint's) counts only against a copper item
+   (see Pad copper). If one counts, use the larger, floored at the board
+   minimum. Netclasses and custom rules are not consulted.
+2. Else, if either item is copper of an NPTH pad that is no copper item, the
+   larger of the two pads' own overrides (not a footprint's), not floored;
+   with none, KiCad checks nothing.
+3. Else the last matching custom rule, even below the board minimum.
+4. Else the larger of the two items' netclass clearances (a zone's own
    clearance if larger), floored at the board minimum.
 
-The same holds between a via and a pad: the pad's override decides.
+`Rules.checked_clearance` gives this, and None where KiCad checks nothing.
+`Rules.clearance` gives the same, and where KiCad checks nothing the
+clearance two copper items would get, which the router keeps from that
+copper anyway, since it is real. Between a via and a pad, the pad's override
+decides.
 
 **NPTH copper that KiCad does not count as copper.** An NPTH pad can have
 copper on a layer without being a copper item to KiCad's DRC
 (`IsOnCopperLayer`; see Pad copper): a circle over a slot, or a padstack
-bare on some layers and not others. DRC checks that copper only through an
-override: the NPTH pad's own or its footprint's, floored at the board
-minimum, even when the other pad's is larger; else the other pad's own
-override (not its footprint's), not floored; else not at all, netclasses
-and custom rules included (bisected to 1 µm). `Rules.clearance` gives the
-override wherever KiCad uses one, and otherwise the usual clearance, which
-the router keeps from that copper anyway, since it is real. An NPTH pad that
-is a copper item (a ring, a square over its hole, a circle off its hole) gets
-the usual clearances.
+bare on some layers and not others. Steps 1 and 2 give its clearances
+(bisected to 1 µm against tracks, vias, SMD and thru-hole pads, and other
+NPTH pads; review 10 added the thru-hole pads, vias and NPTH pairs):
+
+- its own override, or its footprint's, floored at the board minimum, even
+  when the other pad's is larger, which does not count against it;
+- else the other pad's own override (not its footprint's), not floored;
+- else none at all, netclasses and custom rules included.
+
+Between two such NPTH pads neither override counts in step 1, so the larger
+own override decides, not floored (probe cases D170 to D176: 0.1 mm where
+the board minimum is 0.15 mm). Until review 10 `Rules.clearance` floored it
+there, as between copper items. An NPTH pad that is a copper item (a ring, a
+square over its hole, a circle off its hole) gets the usual clearances, also
+against one that is not (D177 to D179).
 
 **Area rules belong to items, not to places.** KiCad evaluates a condition
 such as `A.intersectsArea('X')` on the two items of a pair, in both orders, so
@@ -57,17 +70,34 @@ has to respect it too (see Search).
     layer where the via has no copper, but not against those NPTH holes.
   - The larger override wins, floored at the board's minimum hole clearance.
 - **Otherwise** a rule, else the board minimum.
-- **Not checked by KiCad:** the hole of an NPTH pad written on F.Cu and B.Cu
-  only, with a ring there, against copper on inner layers. On outer layers
-  the ring's own copper clearance decides. The router keeps the hole
-  clearance there anyway, since the hole is real.
-- **Checked on every layer:** the hole of an NPTH pad that is no copper
-  item, and that of a square pad the size of its hole, under its copper.
+- **Checked on every layer, under the pad's own copper too:** a ring (also
+  one on F.Cu alone), a square the size of its hole, and copper of an NPTH
+  pad that is no copper item. KiCad reports one violation per pair, the first
+  check that fails, so where the copper's own clearance is broken as well,
+  only that one shows. A hole rule above the ring's copper clearance shows
+  the hole check (probe case HX_3, a hole under its ring on In1.Cu). Until
+  review 10 this file said KiCad never checks the hole of an NPTH pad with
+  rings against inner copper: that was this masking.
 - **Racy in KiCad:** the hole of an NPTH pad that is a copper item with
   copper nowhere (written on In7.Cu alone on a 4-layer board), against a pad
-  with an override: from one run to the next KiCad used that override, the
-  board minimum or nothing (sampled). `Rules.hole_clearance` gives the
-  override.
+  with an override: from one run to the next KiCad reported at that override
+  or at less (sampled again in review 10, in batches small enough that no
+  other check hides it). Against a track it is steady. `Rules.hole_clearance`
+  gives the override.
+
+**Plated holes are copper where their item has none**
+(`Rules.barrel_clearance`, found in review 10). A via or thru-hole pad that
+removes unused layers has no copper on some layers, but KiCad's DRC still
+takes its plated hole as copper there (its shape on that layer is the hole)
+and checks it twice: at the copper clearance against that item, rules,
+netclasses and the pad's override as usual, and at the hole clearance.
+Copper keeps the larger; KiCad reports whichever check fails, so either can
+decide. On the synthetic rules that is 0.33 mm from the via-to-track rule,
+0.5 mm from a rule, 0.6 mm and 0.8 mm for HV tracks, against a hole
+clearance of 0.25 mm (21 probe cases, `plated_hole_suite`: tracks, vias, SMD
+and thru-hole pads). Until review 10 Flashing rule 1 kept other nets from
+such a hole by the hole clearance alone, so a router following it would
+have broken those rules.
 
 **Hole-to-hole, edge clearance, track width, via diameter and drill:** a rule,
 even below the board minimum, else the board minimum. Overrides play no part.
@@ -119,9 +149,20 @@ and VE_2 failed with the span left out).
 
 **How these values are checked.** Every case is in `tests/drc_probe.py`. It
 compares our value with KiCad's DRC at that value and 1 µm past it (under a
-minimum, over a maximum). There are 92 synthetic cases, 85 on NPTH pads in
-every form KiCad treats differently (`npth_suite`, on the synthetic rules),
-and 16 more on the vme-wren and jetson demo rules.
+minimum, over a maximum). There are 92 synthetic cases; 113 on NPTH pads in
+every form KiCad treats differently, against tracks, vias, SMD and
+thru-hole pads and each other (`npth_suite`); 21 on plated holes where
+their item has no copper (`plated_hole_suite`), all on the synthetic rules;
+and 16 more on the vme-wren and jetson demo rules. Two things in KiCad's
+reports shape the harness:
+
+- KiCad reports one violation per pair of items, the first check that fails.
+  So a check that another hides is probed with values that break it alone
+  (HX_3), and a plated-hole case counts both `clearance` and
+  `hole_clearance`, since either check can be the one reported.
+- KiCad reports at most 199 violations of a type per run and drops the rest
+  silently. A 150-case scan reached it in review 10 and gave false
+  thresholds, so the harness fails when a probed type reaches 199.
 
 ### Rules files (`autorouter/io/kicad_dru.py`)
 
@@ -592,7 +633,8 @@ copper on a span layer L (other than kept end layers) only if
 1. *Fixed shape for other nets on L:* the full pad or via if it has copper on L
    now (recomputed after stripping, from what remains), or if a same-net pour
    on L covers it, since the refill will connect it. Otherwise only the hole,
-   kept away by the hole clearance.
+   which DRC still takes as copper: kept away by the larger of the copper
+   and the hole clearance (`Rules.barrel_clearance`; see Rules).
 2. *While routing, exactly:* when net N's path reaches the hole of one of its
    own unflashed pads or vias on L, that item gains its copper on L. That copper
    joins N's occupancy the way a pin-access stub does: precomputed conflict
@@ -659,6 +701,27 @@ many tracks fit across it. The claim, when demand exceeds capacity, is that no
 router can finish the board, so capacity must never be under-estimated: no
 obstacle may block more of a line than its copper grown by its gap.
 
+- **Gaps** (`metrics.layer_obstacles`). Each is at most what KiCad keeps any
+  new track or via from that obstacle:
+  - copper items: the lowest clearance between two copper items
+    (`Rules.lowest_clearance`: overrides and netclasses floored at the board
+    minimum, rules not);
+  - copper of an NPTH pad that is no copper item: its own override, floored
+    (`Rules.npth_copper_clearance`), and no obstacle without one, as KiCad
+    then checks it against no track or via;
+  - an NPTH hole: the lowest hole clearance, a rule's included
+    (`Rules.lowest_hole_clearance`), on every layer where its pad has no
+    copper, and on every layer for a pad that is no copper item;
+  - a plated hole where its item has no copper: the larger of that and the
+    lowest clearance (see Plated holes);
+  - the board edge: the lowest edge clearance, a rule's included
+    (`Rules.lowest_edge_clearance`).
+
+  Until review 10 holes and the edge had the board minimums, more than a
+  rule below them asks, and NPTH copper that is no copper item had the
+  lowest clearance, which KiCad does not ask of it (it may ask less or
+  nothing). `test_no_obstacle_blocks_more_than_kicad_checks` builds each
+  kind of obstacle and checks its gap against `Rules`.
 - Curves are approximated by chords or circumscribed polygons that can reach
   past the copper by up to their sag. Each obstacle carries that `excess`
   (`Pad.excess`, `CopperGraphic.excess`; an arc track's chords lie up to one

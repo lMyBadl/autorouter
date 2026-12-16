@@ -6,7 +6,7 @@ The core never imports KiCad's Python modules and runs on any Python 3.11+ (test
 
 New vias the router places will keep copper on every layer, as a new via in KiCad does. Removing unused layers changes the drill and copper data that get manufactured, so it will be a config option (M2), never a default.
 
-## Status: M1 done, nine rounds of review fixes in (file I/O, rules, bench harness)
+## Status: M1 done, ten rounds of review fixes in (file I/O, rules, bench harness)
 
 | Piece | Where | Checked by |
 |---|---|---|
@@ -15,9 +15,9 @@ New vias the router places will keep copper on every layer, as a new via in KiCa
 | Splice writer (untouched text stays byte-identical, deterministic UUIDs; vias keep their unused-layer mode, and tracks and vias every field the model does not read, which the writer refuses to copy onto an item that changed); strip takes teardrops with their tracks and tidies groups and tuning patterns | `autorouter/io/kicad_pcb.py` | re-emitting the demos' routing gives identical DRC (vme-wren: except what its tuning patterns change, see below) and reads back every field of every track and via; Feather: 263 teardrops in, 0 after strip |
 | Netclasses: assignments + patterns, merged by priority, KiCad's names ("USB,Default") | `autorouter/io/kicad_pro.py` | netclass names match `pcbnew` on every pad |
 | Custom rules: full parse with KiCad's condition grammar (its precedence is not C's), supported subset applied (incl. `intersectsArea`), everything else reported. KiCad decides whether a file is valid: kicad-cli is asked, and a file it rejects stops the run (KiCad would silently ignore all of its rules) | `autorouter/io/kicad_dru.py`, `kicad_cli.rules_accepted` | unit tests incl. both DRU files shipped with KiCad; 77 conditions measured with kicad-cli (re-measured live with `AUTOROUTER_SLOW=1`); acceptance checked against what DRC did with 6 files |
-| Clearance (vias by pads included; area rules follow the items), hole clearance, hole-to-hole, edge clearance (from Edge.Cuts and from NPTH slots, which KiCad takes as edges), track width, via diameter and drill limits for through, blind, buried and micro vias by layer span, with pad/footprint overrides (and NPTH copper KiCad checks only through them), rules below the board minimum and the layer each rule is matched on | `autorouter/rules.py` | KiCad's DRC, to 1 µm, on 193 cases (synthetic, NPTH pads in every form, vme-wren and jetson rules) |
+| Clearance (vias by pads included; area rules follow the items), hole clearance, hole-to-hole, edge clearance (from Edge.Cuts and from NPTH slots, which KiCad takes as edges), track width, via diameter and drill limits for through, blind, buried and micro vias by layer span, with pad/footprint overrides (and NPTH copper KiCad checks only through them), the plated holes of vias and pads that remove unused layers (DRC checks them as copper too), rules below the board minimum and the layer each rule is matched on | `autorouter/rules.py` | KiCad's DRC, to 1 µm, on 242 cases (synthetic; NPTH pads in every form against tracks, vias, pads and each other; plated holes where their item has no copper; vme-wren and jetson rules) |
 | Exact integer predicates (clearance, overlap) | `autorouter/geometry_exact.py` | unit tests, float reference |
-| Metrics: feasibility bound (cut lines; capacity never under-estimated, curves allowed for), wirelength ratio, vias; pads told apart by footprint position, number and occurrence (references repeat) | `autorouter/metrics.py` | unit tests (incl. KiCad's tinytapeout demo), bench |
+| Metrics: feasibility bound (cut lines; capacity never under-estimated: no obstacle kept further than KiCad's DRC asks, rules below the board minimum included, curves allowed for), wirelength ratio, vias; pads told apart by footprint position, number and occurrence (references repeat) | `autorouter/metrics.py` | unit tests (incl. KiCad's tinytapeout demo), bench |
 | Bench: strip → baseline DRC → route → DRC → diff | `bench/bench.py` | `bench/out/results.md` |
 | Editor plugin | `plugin/` | empty until M6 |
 

@@ -2,20 +2,26 @@
 
 KiCad's order, pinned to 1 um by the DRC probe (tests/drc_probe.py):
 
-Clearance between two items on a layer:
-1. if either item is a pad with a clearance override (its own, else its
-   footprint's; 0 means none), the larger override, never below the board
-   minimum clearance; netclasses and custom rules are not consulted;
-2. else the last matching custom rule (.kicad_dru) with a ``clearance``
+Clearance between two items on a layer (``checked_clearance``):
+1. a pad's clearance override (its own, else its footprint's; 0 means none)
+   counts only against a copper item (``copper_item``); if one counts, the
+   larger, never below the board minimum clearance; netclasses and custom
+   rules are not consulted;
+2. else, if either item is copper of an NPTH pad that is no copper item, the
+   larger of the two pads' own overrides, not floored, or no check at all;
+3. else the last matching custom rule (.kicad_dru) with a ``clearance``
    constraint, condition tried with (A, B) and (B, A); this wins even when it
    is below the board minimum clearance;
-3. else the larger of the two items' own clearances (netclass value; a zone's
+4. else the larger of the two items' own clearances (netclass value; a zone's
    own clearance if larger), never below the board minimum.
-Hole clearance: the hole owner's override (floored at the board minimum hole
-clearance), else the last matching rule, else the board minimum. Hole-to-hole,
-edge clearance and track width: the last matching rule, else the board
-minimum; overrides play no part. In every case a custom rule may go below the
-board minimum.
+Hole clearance: the overrides that count (the hole owner's, and the copper
+item's unless the hole owner is no copper item), floored at the board minimum
+hole clearance, else the last matching rule, else the board minimum. The
+plated hole of a via or thru-hole pad, on a layer where the item has no
+copper, is copper as well: it keeps the larger of the two
+(``barrel_clearance``). Hole-to-hole, edge clearance and track width: the
+last matching rule, else the board minimum; overrides play no part. In every
+case a custom rule may go below the board minimum.
 
 Every query that can meet a layer-scoped custom rule must say which layer it is
 about. Queries about an item that spans layers with no single layer (via size,
@@ -274,26 +280,53 @@ class Rules:
                             "layers needs an explicit layer")
 
     def clearance(self, a, b, layer: Optional[str] = None) -> int:
-        """Copper to copper between two items, on one layer.
-
-        An NPTH pad that is no copper item (``copper_item``) but has copper
-        here is checked by KiCad 10.0.8 only through an override (probed on
-        a circle over a slot and on padstacks bare on some layers,
-        tests/drc_probe.py's npth suite): its own or its footprint's, floored
-        at the board minimum, even when the other item's is larger; else the
-        other pad's own override, not floored (its footprint's does not
-        count); else none at all, netclasses and custom rules included. Then
-        this gives the clearance it would give a copper item, which the
-        router keeps from that copper anyway. Two such pads: not probed; the
-        same."""
+        """Copper to copper between two items, on one layer: KiCad's value
+        (``checked_clearance``), and where KiCad checks none (copper of an
+        NPTH pad that is no copper item, with no override that counts) what
+        it would give two copper items, which the router keeps from that
+        copper anyway, since it is real."""
         layer = self._query_layer(a, b, layer)
-        if self.copper_item(a) != self.copper_item(b):
-            n, x = (b, a) if self.copper_item(a) else (a, b)
-            own = self.clearance_override(n)
-            if own is not None:
-                return max(own, self.br.min_clearance)
-            if isinstance(x, Pad) and x.pad_clearance:
-                return x.pad_clearance
+        c = self.checked_clearance(a, b, layer)
+        return c if c is not None else self._copper_items_clearance(a, b, layer)
+
+    def checked_clearance(self, a, b, layer: Optional[str] = None) -> Optional[int]:
+        """The copper clearance KiCad 10.0.8's DRC checks between two items
+        on one layer, or None where it checks none (each step probed to
+        1 um, tests/drc_probe.py):
+
+        1. Overrides (``clearance_override``: a pad's own, else its
+           footprint's). An item's override counts only against a copper
+           item (``copper_item``). If one counts, the larger, floored at the
+           board minimum; netclasses and custom rules are not consulted.
+           So against a track, a via or any pad, the override of an NPTH pad
+           that is no copper item wins even over a larger one of the other
+           pad, which does not count.
+        2. If either item is no copper item (copper of an NPTH pad with a
+           ringless padstack entry; see ``copper_item``): the larger of the
+           two pads' own overrides (not a footprint's), not floored; else
+           None. That is the other pad's own override against such an NPTH
+           pad (an SMD or thru-hole pad, or an NPTH pad that is a copper
+           item), and the larger own override between two such NPTH pads.
+           Netclasses and custom rules play no part.
+        3. Else the last matching custom rule, even below the board minimum.
+        4. Else the larger netclass clearance, floored at the board minimum.
+
+        Against a via or thru-hole pad on a layer where it has no copper,
+        KiCad checks this clearance from its plated hole (``barrel_clearance``)."""
+        layer = self._query_layer(a, b, layer)
+        ca, cb = self.copper_item(a), self.copper_item(b)
+        overrides = [o for o, counts in ((self.clearance_override(a), cb), (self.clearance_override(b), ca))
+                     if o is not None and counts]
+        if overrides:
+            return max(max(overrides), self.br.min_clearance)
+        if not (ca and cb):
+            own = [x.pad_clearance for x in (a, b) if isinstance(x, Pad) and x.pad_clearance]
+            return max(own) if own else None
+        return self._copper_items_clearance(a, b, layer)
+
+    def _copper_items_clearance(self, a, b, layer: str) -> int:
+        """Steps 1, 3 and 4 of ``checked_clearance`` with every override
+        counted: KiCad's clearance between two copper items."""
         overrides = [o for o in (self.clearance_override(a), self.clearance_override(b))
                      if o is not None]
         if overrides:
@@ -304,6 +337,27 @@ class Rules:
         if c is not None and c.min is not None:
             return c.min                  # KiCad lets a custom rule go below the board minimum
         return max(self.own_clearance(a, layer), self.own_clearance(b, layer))
+
+    def npth_copper_clearance(self, pad: Pad) -> Optional[int]:
+        """What KiCad keeps any track or via from the copper of an NPTH pad
+        that is no copper item (``checked_clearance`` against an item with no
+        override): the pad's override, own or its footprint's, floored at
+        the board minimum; None when it has none, as KiCad then checks none."""
+        o = self.clearance_override(pad)
+        return None if o is None else max(o, self.br.min_clearance)
+
+    def barrel_clearance(self, copper, owner, layer: str) -> int:
+        """Copper to the plated hole of a via or thru-hole pad (``owner``) on
+        a layer where that item has no copper (it removes unused layers).
+        KiCad 10.0.8's DRC takes the plated hole as copper there (its
+        effective shape on that layer is the hole), and checks it twice: at
+        the copper clearance, the same as against the item's copper
+        (``clearance``, rules and the item's override included), and at the
+        hole clearance (``hole_clearance``). Copper keeps the larger
+        (probed against tracks, vias, SMD and thru-hole pads; it reports
+        whichever check fails, so either can decide). An NPTH hole is no
+        copper: it has the hole clearance alone."""
+        return max(self.clearance(copper, owner, layer), self.hole_clearance(copper, owner, layer))
 
     @staticmethod
     def copper_item(item) -> bool:
@@ -326,18 +380,17 @@ class Rules:
         custom rule on this layer, which may go below the board minimum; else
         the board minimum. Netclasses play no part (probed).
 
-        KiCad 10.0.8 never checks the hole of an NPTH pad written on F.Cu and
-        B.Cu only, with a ring there, against inner copper (probed). It checks
-        the hole of one that is no copper item on every layer, and that of a
-        square pad the size of its hole under its copper. For one that is a
-        copper item with copper nowhere (written on In7.Cu on a 4-layer
-        board) its check against a pad with an override is racy: from one run
-        to the next it uses that override, the board minimum or nothing
-        (sampled); this gives the override. Where the copper's own clearance
-        is broken as well, KiCad reported only that one (sampled). The value
-        returned for a hole KiCad does not check is what the rule above
-        gives: the router keeps that clearance anyway, since the hole is
-        real."""
+        KiCad 10.0.8 checks a hole on every layer, under the pad's own copper
+        too (a ring, a square the size of the hole, a ring on F.Cu only; a
+        hole rule above the ring's copper clearance shows it). It reports one
+        violation per pair, so where the copper's own clearance is broken as
+        well, it reports only that one. For an NPTH pad that is a copper item
+        with copper nowhere (written on In7.Cu on a 4-layer board) its check
+        against a pad with an override is racy: from one run to the next it
+        reports at that override or at less (sampled, in batches small
+        enough that no other check hides it); this gives the override.
+        Against a track it is steady. A via or thru-hole pad's hole is also
+        copper where the item has none: ``barrel_clearance``."""
         overrides = [self.clearance_override(hole_owner)]
         if self.copper_item(hole_owner):
             overrides.append(self.clearance_override(copper))
@@ -382,14 +435,36 @@ class Rules:
         return self._rule_any_layer("edge_clearance", self.view(item), None,
                                     self.br.min_copper_edge_clearance)
 
-    def min_clearance_any(self) -> int:
-        """Smallest clearance any pair of items could legally have on this board:
-        overrides and own clearances are floored by the board minimum, custom
-        rules are not."""
+    def lowest_clearance(self) -> int:
+        """Smallest clearance KiCad requires between two copper items
+        (``copper_item``) on this board, such as a new track or via and
+        anything else: overrides and netclass clearances are floored by the
+        board minimum, custom rules are not.
+
+        Copper of an NPTH pad that is no copper item can be held to less:
+        another pad's own override counts against it unfloored, and with no
+        override KiCad checks it not at all (``checked_clearance``). A new
+        track or via is held to that copper only through the NPTH pad's own
+        override, floored (``npth_copper_clearance``), so this bounds every
+        pair a router makes, not every pair of fixed pads."""
         own = [nc.clearance for nc in self.proj.classes.values() if nc.clearance is not None]
         own += [p.local_clearance for p in self.board.pads if p.local_clearance]
         rules = [c.min for r, c in self._rules_by_kind.get("clearance", ()) if c.min is not None]
         return min([max(min(own, default=0), self.br.min_clearance), *rules])
+
+    def lowest_hole_clearance(self) -> int:
+        """Smallest hole clearance KiCad requires on this board: overrides
+        are floored by the board minimum hole clearance, custom rules are
+        not (``hole_clearance``)."""
+        rules = [c.min for r, c in self._rules_by_kind.get("hole_clearance", ()) if c.min is not None]
+        return min([self.br.min_hole_clearance, *rules])
+
+    def lowest_edge_clearance(self) -> int:
+        """Smallest copper-to-edge clearance KiCad requires on this board: a
+        rule, even below the board minimum, else the board minimum
+        (``edge_clearance``)."""
+        rules = [c.min for r, c in self._rules_by_kind.get("edge_clearance", ()) if c.min is not None]
+        return min([self.br.min_copper_edge_clearance, *rules])
 
     # ------------------------------------------------------------ sizes
 

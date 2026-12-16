@@ -7,7 +7,7 @@ from autorouter.io.kicad_dru import (ConditionSyntaxError, DruError, ItemView, L
                                      parse_value)
 from autorouter.kicad_cli import KicadCliError
 from autorouter.io.kicad_pro import parse_project, effective_netclass, pattern_matches
-from autorouter.model import Board, CopperLayer, Pad, Track, Via
+from autorouter.model import Board, CopperLayer, Drill, Pad, Track, Via
 from autorouter.rules import Rules, match_dp_suffix
 
 DEMOS = r"C:\Program Files\KiCad\10.0\share\kicad\demos"
@@ -214,7 +214,7 @@ class DruTests(unittest.TestCase):
         a, b, c = (Track((0, 0), (1, 0), 1, "F.Cu", n) for n in "ABC")
         self.assertEqual(r.clearance(a, b, "F.Cu"), 90_000)
         self.assertEqual(r.clearance(b, c, "F.Cu"), 200_000)
-        self.assertEqual(r.min_clearance_any(), 90_000)
+        self.assertEqual(r.lowest_clearance(), 90_000)
 
     def test_pad_override_beats_rules_and_netclasses(self):
         """Measured with kicad-cli DRC (tests/drc_probe.py): with an override on
@@ -298,28 +298,102 @@ class DruTests(unittest.TestCase):
         def track(net):
             return Track((0, 0), (1, 0), 1, "F.Cu", net)
 
-        for a, b, want, why in [
-                (npth(), track("D"), 200_000, "KiCad no check: the usual"),
-                (npth(), track("HV1"), 600_000, "KiCad no check: the usual"),
-                (npth(), track("R1"), 500_000, "KiCad no check: the usual"),
-                (npth(350_000), track("HV1"), 350_000, "own override"),
-                (npth(100_000), track("D"), 150_000, "own override floored"),
-                (npth(fp=300_000), track("D"), 300_000, "own footprint's override"),
-                (npth(), smd(400_000), 400_000, "the SMD pad's override"),
-                (npth(), smd(100_000), 100_000, "the SMD pad's override, not floored"),
-                (smd(100_000), npth(), 100_000, "either order"),
-                (npth(350_000), smd(400_000), 350_000, "own beats a larger one"),
-                (smd(400_000), npth(fp=350_000), 350_000, "own footprint's beats a larger one"),
-                (npth(0, fp=350_000), smd(400_000), 400_000, "own 0 hides its footprint's"),
-                (npth(), smd(fp=450_000), 450_000, "SMD footprint's: KiCad no check; the usual"),
-                (npth(), smd(fp=100_000), 150_000, "SMD footprint's: the usual, floored"),
-                (npth(item=True), smd(100_000), 150_000, "a copper item: floored"),
-                (npth(350_000, item=True), smd(400_000), 400_000, "a copper item: the larger"),
-                (npth(item=True), track("HV1"), 600_000, "a copper item: netclass")]:
+        via = Via((0, 0), 600_000, 300_000, ("F.Cu", "B.Cu"), "D")
+        # (a, b, clearance, KiCad's check or None, why)
+        for a, b, want, checked, why in [
+                (npth(), track("D"), 200_000, None, "KiCad no check: the usual"),
+                (npth(), track("HV1"), 600_000, None, "KiCad no check: the usual"),
+                (npth(), track("R1"), 500_000, None, "KiCad no check: the usual"),
+                (npth(), via, 200_000, None, "a via: no check either"),
+                (npth(350_000), track("HV1"), 350_000, 350_000, "own override"),
+                (npth(100_000), track("D"), 150_000, 150_000, "own override floored"),
+                (npth(fp=300_000), track("D"), 300_000, 300_000, "own footprint's override"),
+                (npth(100_000), via, 150_000, 150_000, "a via: own override floored"),
+                (npth(), smd(400_000), 400_000, 400_000, "the SMD pad's override"),
+                (npth(), smd(100_000), 100_000, 100_000, "the SMD pad's override, not floored"),
+                (smd(100_000), npth(), 100_000, 100_000, "either order"),
+                (npth(350_000), smd(400_000), 350_000, 350_000, "own beats a larger one"),
+                (smd(400_000), npth(fp=350_000), 350_000, 350_000, "own footprint's beats a larger one"),
+                (npth(0, fp=350_000), smd(400_000), 400_000, 400_000, "own 0 hides its footprint's"),
+                (npth(), smd(fp=450_000), 450_000, None, "SMD footprint's: KiCad no check; the usual"),
+                (npth(), smd(fp=100_000), 150_000, None, "SMD footprint's: the usual, floored"),
+                # two NPTH pads that are no copper item: the larger own override, not floored
+                (npth(), npth(), 200_000, None, "two: no check"),
+                (npth(100_000), npth(), 100_000, 100_000, "two: one's own, not floored"),
+                (npth(), npth(100_000), 100_000, 100_000, "two: the other's own, not floored"),
+                (npth(350_000), npth(400_000), 400_000, 400_000, "two: the larger"),
+                (npth(fp=300_000), npth(), 300_000, None, "two: a footprint's: no check; the usual"),
+                (npth(100_000), npth(fp=300_000), 100_000, 100_000, "two: own, not the other's footprint's"),
+                # with an NPTH pad that is a copper item, as with any pad
+                (npth(item=True), smd(100_000), 150_000, 150_000, "a copper item: floored"),
+                (npth(350_000, item=True), smd(400_000), 400_000, 400_000, "a copper item: the larger"),
+                (npth(item=True), track("HV1"), 600_000, 600_000, "a copper item: netclass"),
+                (npth(100_000), npth(item=True), 150_000, 150_000, "by a copper item: own floored"),
+                (npth(), npth(100_000, item=True), 100_000, 100_000, "by a copper item: its own, not floored"),
+                (npth(), npth(fp=300_000, item=True), 300_000, None, "by a copper item: its footprint's: no check")]:
             self.assertEqual(r.clearance(a, b, "F.Cu"), want, why)
+            self.assertEqual(r.checked_clearance(a, b, "F.Cu"), checked, why)
+            self.assertEqual(r.checked_clearance(b, a, "F.Cu"), checked, why + " (B, A)")
+        self.assertIsNone(r.npth_copper_clearance(npth()))
+        self.assertEqual(r.npth_copper_clearance(npth(100_000)), 150_000)
+        self.assertEqual(r.npth_copper_clearance(npth(fp=300_000)), 300_000)
+        self.assertIsNone(r.npth_copper_clearance(npth(0, fp=300_000)))      # own 0 hides it
         self.assertEqual(r.hole_clearance(smd(400_000), npth(), "F.Cu"), 250_000)
         self.assertEqual(r.hole_clearance(smd(400_000), npth(item=True), "F.Cu"), 400_000)
         self.assertEqual(r.hole_clearance(track("D"), npth(fp=400_000), "F.Cu"), 400_000)
+
+    def test_plated_hole_where_its_item_has_no_copper(self):
+        """KiCad checks the plated hole of a via or thru-hole pad where the
+        item has no copper both as copper, at the clearance against the item,
+        and as a hole: the larger decides (probed, drc_probe.plated_hole_suite)."""
+        dru = parse_dru("""(version 1)
+(rule "vt" (constraint clearance (min 0.33mm)) (condition "A.Type == 'Via' && B.Type == 'Track'"))
+(rule "r" (constraint clearance (min 0.5mm)) (condition "A.NetName == 'R*'"))
+(rule "hx" (constraint hole_clearance (min 0.4mm)) (condition "A.NetName == 'HX*'"))
+(rule "hc" (constraint hole_clearance (min 0.1mm)) (condition "A.NetName == 'HC*'"))
+""")
+        proj = _project([DEFAULT, {"name": "HV", "priority": 0, "clearance": 0.6}],
+                        patterns=[("HV*", "HV")], rules={"min_clearance": 0.15, "min_hole_clearance": 0.25})
+        r = Rules(_board(["D", "HV1", "R1", "HX1", "HC1"]), proj, dru)
+        via = Via((0, 0), 1_200_000, 1_000_000, ("F.Cu", "B.Cu"), "D", remove_unused_layers=True)
+
+        def pth(own=None):
+            return Pad("J1", "1", "thru_hole", None, (0, 0), 0, [], {}, drill=Drill(1_000_000, 1_000_000, True),
+                       local_clearance=own, pad_clearance=own, remove_unused_layers=True)
+
+        def track(net):
+            return Track((0, 0), (1, 0), 1, "B.Cu", net)
+
+        for copper, owner, want, why in [
+                (track("D"), via, 330_000, "via-track rule over the hole clearance"),
+                (track("R1"), via, 500_000, "a clearance rule"),
+                (track("HX1"), via, 400_000, "a hole rule over the copper clearance"),
+                (track("HC1"), via, 330_000, "a hole rule under it"),
+                (track("D"), pth(), 250_000, "the hole clearance"),
+                (track("HV1"), pth(), 600_000, "the netclass"),
+                (track("D"), pth(400_000), 400_000, "the pad's override"),
+                (track("D"), pth(100_000), 250_000, "a low override: the hole clearance")]:
+            self.assertEqual(r.barrel_clearance(copper, owner, "B.Cu"), want, why)
+            self.assertEqual(r.barrel_clearance(copper, owner, "B.Cu"),
+                             max(r.clearance(copper, owner, "B.Cu"), r.hole_clearance(copper, owner, "B.Cu")))
+
+    def test_lowest_clearances(self):
+        """What any pair a router makes can be held to: rules below the board
+        minimum count, overrides and netclasses are floored by it."""
+        dru = parse_dru("""(version 1)
+(rule "c" (constraint clearance (min 0.09mm)) (condition "A.NetName == 'A'"))
+(rule "h" (constraint hole_clearance (min 0.12mm)) (condition "A.NetName == 'A'"))
+(rule "e" (constraint edge_clearance (min 0.3mm)) (condition "A.NetName == 'A'"))
+(rule "hi" (constraint hole_clearance (min 0.6mm)) (condition "A.NetName == 'B'"))
+""")
+        proj = _project([DEFAULT], rules={"min_clearance": 0.15, "min_hole_clearance": 0.25,
+                                          "min_copper_edge_clearance": 0.5})
+        r = Rules(_board(["A", "B"]), proj, dru)
+        self.assertEqual((r.lowest_clearance(), r.lowest_hole_clearance(), r.lowest_edge_clearance()),
+                         (90_000, 120_000, 300_000))
+        r = Rules(_board(["A", "B"]), proj, parse_dru("(version 1)\n"))
+        self.assertEqual((r.lowest_clearance(), r.lowest_hole_clearance(), r.lowest_edge_clearance()),
+                         (200_000, 250_000, 500_000))
 
     def test_layer_scope_follows_kicad(self):
         """KiCad checks hole size, hole-to-hole and edge clearance without a

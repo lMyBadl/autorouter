@@ -221,9 +221,17 @@ def track_prims(t: Track, max_error: int) -> tuple[list[Capsule], int]:
 
 def layer_obstacles(board: Board, rules: Rules, layers: list[str], cmin: int) -> dict[str, list]:
     """Fixed obstacles per layer as (primitive, gap) for the feasibility
-    bound: pad copper and copper graphics (gap cmin), bare holes and holes on
-    layers a pad doesn't flash (gap = minimum hole clearance), locked tracks
-    and vias (gap cmin).
+    bound, each gap at most what KiCad's DRC keeps any new track from it:
+
+    - copper of pads, copper graphics, locked tracks and vias: cmin, the
+      lowest clearance between copper items (``Rules.lowest_clearance``);
+    - copper of an NPTH pad that is no copper item: only with an override of
+      its own, at that (``Rules.npth_copper_clearance``); KiCad checks it
+      against no track or via otherwise;
+    - holes where their pad or via has no copper: an NPTH hole at the lowest
+      hole clearance; a plated one at the larger of that and cmin, as KiCad
+      checks it both as a hole and as copper (``Rules.barrel_clearance``);
+      the hole of an NPTH pad that is no copper item on every layer.
 
     The bound needs capacity over-estimated, so no obstacle may block more of
     a line than its true copper grown by its gap. A shape that may reach
@@ -231,8 +239,10 @@ def layer_obstacles(board: Board, rules: Rules, layers: list[str], cmin: int) ->
     CopperGraphic.excess) blocks with its gap reduced by that much, and is
     left out when the gap is smaller; copper whose excess is not known (text,
     whose obstacle is an estimate) is left out. Leaving copper out only
-    raises capacity."""
-    hole_gap = rules.br.min_hole_clearance
+    raises capacity: so are a hole under its pad's copper and an NPTH hole
+    that KiCad also takes as a board edge (``Pad.hole_is_edge``)."""
+    hole_gap = rules.lowest_hole_clearance()
+    barrel_gap = max(cmin, hole_gap)
     obst: dict[str, list] = {l: [] for l in layers}
 
     def add(l: str, prims, gap: int, excess: Optional[int]):
@@ -242,13 +252,16 @@ def layer_obstacles(board: Board, rules: Rules, layers: list[str], cmin: int) ->
         if g >= 0:
             obst[l].extend((prim, g) for prim in prims)
     for p in board.pads:
-        for l in p.layers:
-            add(l, p.shapes[l], cmin, p.excess)
+        gap = cmin if p.copper_item else rules.npth_copper_clearance(p)
+        if gap is not None:
+            for l in p.layers:
+                add(l, p.shapes[l], gap, p.excess)
         if p.drill is not None:
             hole = p.hole_shape()
+            plated = p.kind != "np_thru_hole"
             for l in layers:
-                if l not in p.layers:
-                    add(l, [hole], hole_gap, 0)
+                if l not in p.layers or not p.copper_item:
+                    add(l, [hole], barrel_gap if plated else hole_gap, 0)
     for g in board.graphics:
         add(g.layer, g.shape, cmin, g.excess)
     for t in board.tracks:
@@ -261,7 +274,7 @@ def layer_obstacles(board: Board, rules: Rules, layers: list[str], cmin: int) ->
                 if v.flashed is None or l in v.flashed:
                     add(l, [Capsule(v.pos, v.pos, v.size_on(l) // 2)], cmin, 0)
                 else:
-                    add(l, [Capsule(v.pos, v.pos, v.drill // 2)], hole_gap, 0)
+                    add(l, [Capsule(v.pos, v.pos, v.drill // 2)], barrel_gap, 0)
     return obst
 
 
@@ -291,7 +304,8 @@ def feasibility_bound(board: Board, rules: Rules, step: int = 1_000_000,
 
     Claim, when a cut reports demand > capacity: no legal routing completes the
     demand nets on the counted layers. Demand uses each net's narrowest
-    DRC-legal width and the smallest clearance any pair can have; capacity is
+    DRC-legal width and the lowest clearance between two copper items, such
+    as two tracks (``Rules.lowest_clearance``); capacity is
     over-estimated (relaxation; no obstacle blocks more than its copper does,
     see layer_obstacles), so the claim holds for every router. Layers in
     ``planes`` are not counted, so the claim is "with the plane layers kept free
@@ -305,11 +319,12 @@ def feasibility_bound(board: Board, rules: Rules, step: int = 1_000_000,
     layers = [l for l in board.copper_names if l not in planes]
     nets = demand_nets(board, rules, skip_netclasses)
     pads_by_net = board.pads_by_net()
-    cmin = rules.min_clearance_any()
+    cmin = rules.lowest_clearance()
     demand = {n: rules.min_legal_width(n) + cmin for n in nets}
     # The edge polyline may sit up to one sag inside an outward arc; shrinking by
-    # less keeps capacity an over-estimate.
-    edge_gap = max(0, rules.br.min_copper_edge_clearance - edge_sag(board))
+    # less keeps capacity an over-estimate. A rule may let some copper nearer
+    # the edge than the board minimum.
+    edge_gap = max(0, rules.lowest_edge_clearance() - edge_sag(board))
     obst = layer_obstacles(board, rules, layers, cmin)
     # one entry per rule area: its outlines (line_capacity takes a list of these)
     keepouts = {l: [z.outlines for z in board.zones if z.is_rule_area and z.keepout.tracks

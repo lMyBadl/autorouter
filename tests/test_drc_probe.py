@@ -46,6 +46,9 @@ class DrcProbe(unittest.TestCase):
     def test_npth_copper(self):
         self.check(drc_probe.npth_suite())
 
+    def test_plated_holes_where_their_item_has_no_copper(self):
+        self.check(drc_probe.plated_hole_suite())
+
     @unittest.skipUnless(os.path.isdir(os.path.join(DEMOS, "vme-wren")), "KiCad demos not installed")
     def test_vme_wren_rules(self):
         self.check(drc_probe.demo_suite("vme", DEMOS))
