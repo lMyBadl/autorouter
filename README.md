@@ -6,7 +6,7 @@ The core never imports KiCad's Python modules and runs on any Python 3.11+ (test
 
 New vias the router places will keep copper on every layer, as a new via in KiCad does. Removing unused layers changes the drill and copper data that get manufactured, so it will be a config option (M2), never a default.
 
-## Status: M1 done, eleven rounds of review fixes in (file I/O, rules, bench harness)
+## Status: M1 done, twelve rounds of review fixes in (file I/O, rules, bench harness)
 
 | Piece | Where | Checked by |
 |---|---|---|
@@ -45,14 +45,19 @@ Compared with DRC on the stripped board (zones refilled):
 - **new warnings:** 0, except types listed in `warning_allowlist` in `bench/bench.toml`
 - **unconnected items:** reported as the completion rate
 
-KiCad's DRC reports at most 199 violations of a type in a run (499 clearance violations and unconnected items) and drops the rest without a word, so a report at that limit may hold only some of a type, and two reports may hold different ones (measured; `kicad_cli.capped_types`). The bench never diffs such a list as if it were whole:
-- a type at its limit on the stripped board is not diffed, and the row's verdict is "unknown" unless something else fails it or the type is an allowlisted warning;
-- a type at its limit on the routed board alone counts as a lower bound (≥) of new violations;
-- unconnected items past 499 are counted with pcbnew, zones refilled as DRC refills them (the count equals DRC's list on all 22 bench reports under the limit, and goes on past it: stripped `video` has 1,345, stripped `vme_wren` 4,651, where DRC lists 499 for each). Without KiCad's Python they show as ≥499 and the completion as unknown, and a routed board past the limit gets no wirelength ratio, since which nets are done is not known.
+KiCad's DRC reports at most 199 violations of a type in a run (499 clearance violations and unconnected items) and drops the rest without a word (measured; `kicad_cli.capped_types`). A type at its limit also changes what KiCad reports under the types it tests together with it (`kicad_cli.LINKED`, from KiCad 10.0's DRC source): a pair of copper items goes under the first of `shorting_items`, `clearance` and `hole_clearance` that it fails and that has room, so past 199 shorts the rest come back as `clearance`, and past 499 clearance violations as `hole_clearance` (both measured). Which pairs move, and which few are dropped outright, depends on the order KiCad's threads take them in, so it differs between two boards. The bench never diffs such lists as if they were whole and typed as with no limit: where a type is at its limit in either report, its linked types are compared as one, by the items each violation names. A routed violation the stripped board's report lacks is then:
+- **new** if it names an item the stripped board does not have (a track or via the engine added): the stripped board cannot have it, whatever its report holds;
+- **not new** if routing cannot change its type (`kicad_cli.ROUTING_FREE`: `silk_overlap` and `courtyards_overlap`, which compare silk with silk and courtyards with courtyards; measured that tracks and vias take no part, unless a custom `silk_clearance` rule may apply off the silk layers, and then `silk_overlap` is diffed like the others). This holds only for an engine that changed nothing but routing, which the bench checks: stripping its board must give the stripped board, byte for byte;
+- **unsure** if the stripped board's report may have dropped it (its type or a linked one is at its limit there);
+- **new** otherwise: the stripped board's report lists every violation of its type, or of its linked types where those are compared as one.
 
-Until review 11 the bench took those lists as whole: the stripped `video` and `vme_wren` boards showed 499 unconnected items, and `vme_wren`'s 199 `silk_overlap` warnings, at the limit on every board, were diffed. The verdicts did not change, since both engines finish every net and leave the silkscreen alone.
+A routed report at a limit may hold more new violations (≥). The verdict is "NO" when a new violation fails the board whatever linked type KiCad would list it under, "unknown" when one may (an unsure one, or one the routed report may have dropped), and "yes" when none can. A type may fail the board unless it is an allowlisted warning; KiCad gives every violation of a type the same severity unless a rule sets one, so where the rules set severities, the ones KiCad dropped may be errors. The probe harness refuses a report where a type linked to a probed one is at its limit.
 
-The `original` and `roundtrip` rows for `multichannel_mixer_unrouted`, `feather` and `vme_wren` fail because of errors already in the demos. `vme_wren` also has 199 `silk_overlap` warnings, at KiCad's limit on every board, so they cannot be diffed there.
+Unconnected items past 499 are counted with pcbnew, zones refilled as DRC refills them (the count equals DRC's list on all 22 bench reports under the limit, and goes on past it: stripped `video` has 1,345, stripped `vme_wren` 4,651, where DRC lists 499 for each). The count is used only if it is at least the length of DRC's list and pcbnew takes every listed item as unconnected (its two items of one net, not connected), and it is kept in the DRC cache, so a later run without KiCad's Python reads it. Where there is no count, they show as ≥499 and the completion as unknown. A routed board past the limit gets no wirelength ratio, since which nets are done is not known.
+
+Until review 11 the bench took those lists as whole: the stripped `video` and `vme_wren` boards showed 499 unconnected items, and `vme_wren`'s 199 `silk_overlap` warnings, at the limit on every board, were diffed. Review 11's fix stopped diffing them, which left `vme_wren` unable to pass whatever an engine did (review 12); they no longer count, as routing cannot change them. The verdicts did not change, since both engines finish every net and leave the silkscreen alone.
+
+The `original` and `roundtrip` rows for `multichannel_mixer_unrouted`, `feather` and `vme_wren` fail because of errors already in the demos. `vme_wren` also has 199 `silk_overlap` warnings, at KiCad's limit on every board; routing cannot change them, so they do not count.
 
 `multichannel_mixer_unrouted`: KiCad's demo ships with a partly routed B.Cu track (net `Net-(IC5B-IN-)`) that sits 0.200–0.225 mm from RV13, RV14 and C34 pads, but the board minimum clearance is 0.3 mm. Those 3 clearance errors belong to the demo, not to the reader or writer: the roundtrip row matches the original row exactly.
 

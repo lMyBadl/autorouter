@@ -13,8 +13,9 @@ Results go to bench/out/results.md and results.json; `text` writes
 bench/out/text.md and text.json. Run `text` with KiCad's Python to check
 each text against its own obstacle (pcbnew), not just against all of them.
 Run `run` with KiCad's Python too: KiCad's DRC lists at most 499
-unconnected items, and pcbnew counts those past it; elsewhere they show as
-a lower bound and the completion as unknown.
+unconnected items, and pcbnew counts those past it. The counts are kept in
+bench/out/.drc_cache; a board with none there shows them as a lower bound
+and its completion as unknown.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -37,6 +39,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 from autorouter import kicad_cli                                  # noqa: E402
+from autorouter.io import kicad_dru                                 # noqa: E402
 from autorouter.io.kicad_dru import DruError, load_dru             # noqa: E402
 from autorouter.io.kicad_pcb import add_routing, read_board, strip_routing  # noqa: E402
 from autorouter.io.sexpr import parse                              # noqa: E402
@@ -129,48 +132,104 @@ def cached_drc(pcb: str) -> dict:
     return rep
 
 
-def unconnected_count(pcb: str) -> Optional[int]:
+def unconnected_count(pcb: str, listed: list) -> Optional[dict]:
     """All the board's unconnected items, zones refilled as kicad-cli's DRC
-    refills them, counted with pcbnew; None without KiCad's Python.
+    refills them, counted with pcbnew and checked against the ones DRC
+    listed (``pcbnew_unconnected``): {"unconnected": count, "disagree":
+    listed items pcbnew does not take as unconnected}. Kept in the DRC
+    cache, which KiCad's Python fills and any Python reads; None if it is
+    not there and pcbnew is missing.
 
     kicad-cli's DRC lists at most 499 (``kicad_cli.report_limit``). pcbnew's
     count is the length of that list wherever the list is shorter (every
     report of the bench boards, measured) and goes on past it
     (tests/test_bench.py)."""
-    if pcbnew is None:
-        return None
     cp = os.path.join(CACHE, _cache_key(pcb) + ".unconnected.json")
     if os.path.exists(cp):
         with open(cp, encoding="utf-8") as f:
-            return json.load(f)["unconnected"]
-    n = pcbnew_unconnected(pcb)
+            got = json.load(f)
+        if "disagree" in got:              # older entries hold an unchecked count
+            return got
+    if pcbnew is None:
+        return None
+    n, disagree = pcbnew_unconnected(pcb, listed)
+    got = {"unconnected": n, "disagree": disagree}
     os.makedirs(CACHE, exist_ok=True)
     with open(cp, "w", encoding="utf-8") as f:
-        json.dump({"unconnected": n}, f)
-    return n
+        json.dump(got, f)
+    return got
 
 
-def pcbnew_unconnected(pcb: str) -> int:
+def pcbnew_unconnected(pcb: str, listed: list = ()) -> tuple[int, int]:
     """pcbnew's count of the unconnected items (ratsnest edges shown) once
-    the zones are refilled."""
+    the zones are refilled, and how many of the listed ones (DRC's) it does
+    not take as unconnected: their two items (pads, tracks, vias, zones,
+    copper graphics) must be of one net and not connected (pcbnew's
+    GetConnectedItems; items that share a uuid pass if any two of them
+    do)."""
     b = pcbnew.LoadBoard(pcb)
     b.BuildConnectivity()
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     b.BuildConnectivity()
     c = b.GetConnectivity()
     c.RecalculateRatsnest()
-    return c.GetUnconnectedCount(True)
+    by_uuid: dict = {}              # items that can carry a net
+    items = [*b.GetTracks(), *b.Zones(), *b.GetDrawings()]
+    for fp in b.GetFootprints():
+        items += [*fp.Pads(), *fp.GraphicalItems()]
+    for it in items:
+        if hasattr(it, "GetNetCode"):
+            by_uuid.setdefault(it.m_Uuid.AsString(), []).append(it)
+
+    def apart(x, y):
+        return (x.GetNetCode() == y.GetNetCode()
+                and y.m_Uuid.AsString() not in {i.m_Uuid.AsString() for i in c.GetConnectedItems(x)})
+    disagree = 0
+    for u in listed:
+        ends = [by_uuid.get(i.get("uuid"), []) for i in u.get("items", [])]
+        if len(ends) != 2 or not any(apart(x, y) for x in ends[0] for y in ends[1]):
+            disagree += 1
+    return c.GetUnconnectedCount(True), disagree
 
 
 def unconnected(pcb: str, report: dict) -> tuple[Optional[int], str]:
     """The board's unconnected items and where the number comes from: the
-    DRC report's list when it is shorter than KiCad's limit, else pcbnew's
-    count, else None (the list was cut short and pcbnew is missing)."""
-    n = len(report["unconnected_items"])
-    if n < kicad_cli.report_limit(kicad_cli.UNCONNECTED):
-        return n, "drc"
-    exact = unconnected_count(pcb)
-    return (exact, "pcbnew") if exact is not None else (None, "capped")
+    DRC report's list when it is shorter than KiCad's limit; else pcbnew's
+    count ("pcbnew"), used only if it is at least the list's length and
+    pcbnew takes every listed item as unconnected ("pcbnew disagrees"
+    otherwise); else None ("capped": the list was cut short and there is no
+    count, as pcbnew is missing)."""
+    listed = report["unconnected_items"]
+    if len(listed) < kicad_cli.report_limit(kicad_cli.UNCONNECTED):
+        return len(listed), "drc"
+    got = unconnected_count(pcb, listed)
+    if got is None:
+        return None, "capped"
+    if got["unconnected"] < len(listed) or got["disagree"]:
+        return None, "pcbnew disagrees"
+    return got["unconnected"], "pcbnew"
+
+
+def rule_facts(pcb: str) -> tuple[frozenset, Optional[set]]:
+    """From the board's rules file: the types routing cannot change on it
+    (``kicad_cli.ROUTING_FREE``, without silk_overlap where a silk rule may
+    apply to copper), and the severities its rules set (None if the file
+    does not parse: any)."""
+    p = os.path.splitext(pcb)[0] + ".kicad_dru"
+    if not os.path.exists(p):
+        return kicad_cli.ROUTING_FREE, set()
+    text = _read(p)
+    free = kicad_cli.ROUTING_FREE
+    if kicad_dru.silk_rules_reach_copper(text):
+        free = free - {"silk_overlap"}
+    return free, kicad_dru.rule_severities(text)
+
+
+def only_routing(text: str, stripped_text: str) -> bool:
+    """Whether an engine's board differs from the stripped board in its
+    routing alone: stripping it gives the stripped board. Only then are the
+    types routing cannot change the same in both."""
+    return strip_routing(text) == stripped_text
 
 
 def item_key(i: dict) -> tuple:
@@ -185,30 +244,79 @@ def vkey(v: dict) -> tuple:
     return (v["type"], tuple(sorted(item_key(i) for i in v.get("items", []))))
 
 
-def diff_drc(base: dict, routed: dict, allowlist: set[str]) -> dict:
+def diff_drc(base: dict, routed: dict, allowlist: set[str], base_uuids: Optional[set] = None,
+             free: frozenset = frozenset(), rule_severities: Optional[set] = frozenset()) -> dict:
     """New violations: routed minus base, counted as multisets, so a second
     violation between items KiCad cannot tell apart still counts.
 
-    KiCad's DRC reports at most a limit of each type and drops the rest
-    (``kicad_cli.capped_types``), and which ones it keeps can differ between
-    two boards. A type at its limit in the base report is not diffed: the
-    base lists only some of them, so no routed one can be called new
-    (``unknown``). At its limit in the routed report alone, each one the
-    base does not have is new, and there may be more (``at_least``). So the
-    counts are new violations for certain, and ``pass`` is True only when no
-    type that would fail the board is at its limit in either report; None
-    when that cannot be told."""
-    cb, cr = kicad_cli.capped_types(base), kicad_cli.capped_types(routed)
-    left = _count(vkey(v) for v in base["violations"])
-    new = []
+    KiCad's DRC reports at most a limit of each type and drops the rest, and
+    a type at its limit moves violations to the types linked to it or drops
+    them (``kicad_cli.cut_types``); which ones depends on the order KiCad's
+    threads take them in, so it can differ between two boards. Where a type
+    is cut short in either report, its linked types are compared as one, by
+    the items each violation names: KiCad's choice among them is no longer
+    the board's. A routed violation the base lacks is then:
+
+    - new, if it names an item the stripped board does not have (its uuid
+      is not in ``base_uuids``): the base cannot hold it;
+    - old, if routing cannot change its type (``free``, from
+      ``kicad_cli.ROUTING_FREE`` for a board whose engine changed nothing
+      but tracks, vias and zone fills): the two boards have the same ones;
+    - unsure, if the base may have dropped it (its type is cut short there);
+    - new otherwise: the base lists every violation of its type, or of its
+      linked types where they are compared as one.
+
+    Where the routed report is cut short, it may hold more new ones
+    (``at_least``), and a violation listed under a linked type may be one
+    KiCad would list under another (that might be allowlisted). A type
+    that may fail the board is one not allowlisted, or one whose
+    violations may be errors: KiCad gives every violation of a type the
+    same severity unless a rule sets one (``rule_severities``, None: not
+    known). ``pass`` is False when a new violation fails the board whatever
+    type KiCad would list it under, None when one may, and True when none
+    can."""
+    unc = kicad_cli.UNCONNECTED
+    cb, cr = kicad_cli.cut_types(base) - {unc}, kicad_cli.cut_types(routed) - {unc}
+
+    def key(v):            # linked types cut short in either report count as one
+        t, items = vkey(v)
+        return (kicad_cli.linked(t) if t in cb | cr else t), items
+    left = _count(key(v) for v in base["violations"])
+    new, unsure = [], []
     for v in routed["violations"]:
-        if v["type"] in cb:
-            continue
-        k = vkey(v)
+        t, k = v["type"], key(v)
         if left.get(k, 0) > 0:
             left[k] -= 1
+        elif base_uuids is not None and any(i.get("uuid") and i["uuid"] not in base_uuids
+                                            for i in v.get("items", [])):
+            new.append(v)
+        elif t in free and t in cb | cr:
+            continue
+        elif t in cb:
+            unsure.append(v)
         else:
             new.append(v)
+
+    def severities(t):     # the severities a violation of type t may have
+        if rule_severities is None:
+            return {"error", "warning"}
+        s = {v["severity"] for v in (*base["violations"], *routed["violations"]) if v["type"] == t}
+        return (s or {"error", "warning"}) | set(rule_severities)
+
+    def may_fail(t):
+        return t not in allowlist or "error" in severities(t)
+
+    def others(v):         # other types KiCad may list v under with no limit reached
+        return kicad_cli.linked(v["type"]) - {v["type"]} if v["type"] in cr else set()
+
+    def fails_as_listed(v):
+        return v["severity"] == "error" or v["type"] not in allowlist
+
+    def fails(v):          # fails the board, whatever type KiCad would list it under
+        return fails_as_listed(v) and not (others(v) & allowlist)
+    # the types KiCad may list a new one under but did not are cut short in
+    # the routed report, so among these
+    hidden = sorted(cr - free)
     errors = [v for v in new if v["severity"] == "error"]
     warns = [v for v in new if v["severity"] != "error"]
     allowed = [v for v in warns if v["type"] in allowlist]
@@ -216,19 +324,25 @@ def diff_drc(base: dict, routed: dict, allowlist: set[str]) -> dict:
     by_type = lambda vs: dict(sorted(_count(v["type"] for v in vs).items()))
     nb = _count(v["type"] for v in base["violations"])
     nr = _count(v["type"] for v in routed["violations"])
-    capped = {t: [nb.get(t, 0), nr.get(t, 0)] for t in sorted(set(cb) | set(cr)) if t != kicad_cli.UNCONNECTED}
-
-    def fails(t):        # would a new violation of this type fail the board?
-        sev = {v["severity"] for v in (*base["violations"], *routed["violations"]) if v["type"] == t}
-        return t not in allowlist or "error" in sev
-    certain = bool(errors or bad_warns)
+    capped = set(kicad_cli.capped_types(base)) | set(kicad_cli.capped_types(routed))
+    if any(fails(v) for v in new):
+        verdict = False
+    elif any(fails_as_listed(v) for v in new + unsure) or any(may_fail(t) for t in hidden):
+        verdict = None
+    else:
+        verdict = True
     return {"new_errors": len(errors), "new_errors_by_type": by_type(errors),
             "new_warnings": len(bad_warns), "new_warnings_by_type": by_type(bad_warns),
             "allowlisted": by_type(allowed),
-            "capped": capped,
-            "unknown": [t for t in capped if t in cb],
-            "at_least": [t for t in capped if t not in cb],
-            "pass": False if certain else (None if any(fails(t) for t in capped) else True),
+            "unsure_errors_by_type": by_type(v for v in unsure if v["severity"] == "error"),
+            "unsure_warnings_by_type": by_type(v for v in unsure if v["severity"] != "error"),
+            "capped": {t: [nb.get(t, 0), nr.get(t, 0)] for t in sorted(capped - {unc})},
+            "cut": {"base": sorted(cb), "routed": sorted(cr)},
+            "routing_free": sorted(free & (cb | cr)),
+            "at_least": hidden,
+            "more_errors": any("error" in severities(t) for t in hidden),
+            "more_warnings": any(severities(t) - {"error"} for t in hidden),
+            "pass": verdict,
             "unconnected_base": len(base["unconnected_items"]),
             "unconnected_routed": len(routed["unconnected_items"])}
 
@@ -317,12 +431,16 @@ def bench_board(name: str, engines: list[str], cfg, pool) -> list[dict]:
 
     base = base_f.result()
     allow = set(cfg["bench"].get("warning_allowlist", []))
+    base_uuids = set(re.findall(r'\(uuid\s+"([^"]*)"\)', stripped_text))
+    free, sevs = rule_facts(src)
     # KiCad lists at most 499 unconnected items; past that, pcbnew counts them
     base_unc, base_src = unconnected(stripped, base)
     results = []
     for eng, (p, text, rt, fut) in routed.items():
         rep = fut.result()
-        d = diff_drc(base, rep, allow)
+        routing_only = only_routing(text, stripped_text)
+        d = diff_drc(base, rep, allow, base_uuids, free if routing_only else frozenset(), sevs)
+        d["routing_only"] = routing_only
         d["unconnected_base"], d["unconnected_base_from"] = base_unc, base_src
         d["unconnected_routed"], d["unconnected_routed_from"] = unconnected(p, rep)
         # routed copper for the metrics below (no obstacles involved): the raw reader
@@ -540,28 +658,38 @@ def write_report(rows: list[dict]):
             f"| {r['board']} | {r['engine']} | {r['layers']} | "
             f"{'-' if r['completion'] is None else format(r['completion'], '.1%')} | "
             f"{_fmt_unc(r, 'base')}→{_fmt_unc(r, 'routed')} | "
-            f"{_fmt_new(r['new_errors'], r['new_errors_by_type'], r['at_least'])} | "
-            f"{_fmt_new(r['new_warnings'], r['new_warnings_by_type'], r['at_least'])} | "
+            f"{_fmt_new(r['new_errors'], r['new_errors_by_type'], r['at_least'], r['more_errors'], r['unsure_errors_by_type'])} | "
+            f"{_fmt_new(r['new_warnings'], r['new_warnings_by_type'], r['at_least'], r['more_warnings'], r['unsure_warnings_by_type'])} | "
             f"{_fmt_types(r['allowlisted']) or '-'} | "
-            f"{', '.join(f'{t}: {b}→{n}' for t, (b, n) in r['capped'].items()) or '-'} | {r['vias']['total']} | "
+            f"{_fmt_capped(r)} | {r['vias']['total']} | "
             f"{wl} | {fe['worst_ratio']} ({fe['worst_cut']}) | "
             f"{fe['overflow_cuts']}/{fe['cuts']} | {_fmt_pass(r['pass'])} |")
     limit = kicad_cli.report_limit(kicad_cli.UNCONNECTED)
     counted, seen = [], set()           # counts pcbnew made; each stripped board once
     for r in rows:
-        if r["unconnected_base_from"] == "pcbnew" and r["board"] not in seen:
-            counted.append(f"{r['board']} stripped: {r['unconnected_base']}")
-        if r["unconnected_routed_from"] == "pcbnew":
-            counted.append(f"{r['board']} {r['engine']}: {r['unconnected_routed']}")
+        for key, who in (("base", "stripped"), ("routed", r["engine"])):
+            src = r[f"unconnected_{key}_from"]
+            if src not in ("drc", "capped") and (key == "routed" or r["board"] not in seen):
+                n = r[f"unconnected_{key}"]
+                counted.append(f"{r['board']} {who}: {n if src == 'pcbnew' else 'not used, ' + src}")
         seen.add(r["board"])
+    changed = [f"{r['board']} {r['engine']}" for r in rows if not r["routing_only"]]
+    linked = "; ".join(", ".join(sorted(g)) for g in kicad_cli.LINKED)
     flash = [f"{r['board']}: {r['flashing']['unflashed']}/{r['flashing']['conditional']} without copper; "
              f"blanket rule +{r['flashing']['blanket_mm2']} mm², pour rule +{r['flashing']['pour_mm2']} mm²"
              for r in rows if r["engine"] == "original" and r["flashing"]["conditional"]]
     notes = ["", f"KiCad's DRC reports at most {kicad_cli.REPORT_LIMIT} violations of a type in a run "
              f"({limit} clearance violations and unconnected items) and drops the rest; a type at its "
-             "limit is not diffed where the stripped board has it, and its new count is a lower "
-             "bound (≥) where only the routed board has it. Unconnected items past the limit, counted "
-             "with pcbnew (≥ where pcbnew is missing): " + ("; ".join(counted) or "none"),
+             f"limit also moves violations to, or drops them from, the types KiCad tests with it ({linked}), "
+             "so where one is cut short in either report, its linked types are compared as one, by the "
+             "items each violation names. A routed violation the stripped board's report lacks is new if "
+             "it names an item the stripped board does not have; not new if routing cannot change its "
+             f"type (routing-free: {', '.join(sorted(kicad_cli.ROUTING_FREE))}, unless the rules bring "
+             "silk against copper); unsure if the stripped board's report may have dropped it; new "
+             "otherwise. ≥: the routed report may hold more. Engines that changed more than "
+             "routing (routing-free types diffed like the others): " + ("; ".join(changed) or "none")
+             + ". Unconnected items past the limit, counted with pcbnew where it takes every listed "
+             "one as unconnected (≥ where there is no count): " + ("; ".join(counted) or "none"),
              "", "Remove-unused-layers pads and vias, (item, layer) pairs (docs/design.md, Flashing): "
              + ("; ".join(flash) or "none on these boards"),
              "", "Copper text checked against kicad-cli's drawing on loading (runs, seconds to load): " + "; ".join(
@@ -586,11 +714,21 @@ def _fmt_types(d: dict) -> str:
     return "(" + ", ".join(f"{k}: {v}" for k, v in d.items()) + ")" if d else ""
 
 
-def _fmt_new(n: int, by_type: dict, at_least: list) -> str:
-    """A count of new violations; ≥ where a type was cut short in the routed report."""
+def _fmt_new(n: int, by_type: dict, at_least: list, more: bool, unsure: dict) -> str:
+    """A count of new violations: ≥ where the routed report may hold more
+    (of a type cut short in it), then the unsure ones."""
     ge = lambda t: "≥" if t in at_least else ""
-    total = ("≥" if any(t in at_least for t in by_type) else "") + str(n)
-    return total + (" (" + ", ".join(f"{t}: {ge(t)}{c}" for t, c in by_type.items()) + ")" if by_type else "")
+    total = ("≥" if more else "") + str(n)
+    s = total + (" (" + ", ".join(f"{t}: {ge(t)}{c}" for t, c in by_type.items()) + ")" if by_type else "")
+    return s + (f" + {sum(unsure.values())} unsure {_fmt_types(unsure)}" if unsure else "")
+
+
+def _fmt_capped(r: dict) -> str:
+    """The types at KiCad's limit in either report, stripped→routed; those
+    routing cannot change marked."""
+    free = set(r["routing_free"])
+    return ", ".join(f"{t}: {b}→{n}" + (" (routing-free)" if t in free else "")
+                     for t, (b, n) in r["capped"].items()) or "-"
 
 
 def _fmt_unc(r: dict, key: str) -> str:

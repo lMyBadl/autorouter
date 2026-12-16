@@ -61,7 +61,8 @@ violation per pair and layer, the first check that fails, so a kind counts
 its own type only where no other check of the pair fails first; the b kinds
 count either type, as either check can decide. KiCad also stops reporting a
 type after 199 violations in a run (499 for clearance;
-kicad_cli.report_limit), which kicad_violations refuses.
+kicad_cli.report_limit) and then reports pairs under the types linked to
+it (kicad_cli.LINKED), which kicad_violations refuses.
 """
 
 from __future__ import annotations
@@ -566,14 +567,16 @@ def our_clearances(path: str, uuids, suite: Suite) -> list[int]:
 def kicad_violations(path: str, uuids, pairs) -> tuple[list[int], list]:
     """Per pair, KiCad's violations of the pair's type; plus the violations of
     a probed type between items of different pairs."""
-    from autorouter.kicad_cli import capped_types, drc
+    from autorouter.kicad_cli import capped_types, drc, linked
     report = drc(path, os.path.splitext(path)[0] + "-drc.json", refill_zones=False)
     pair_of = {}
     for k, (a, b) in enumerate(uuids):
         pair_of[a] = pair_of[b] = k
     probed = {t for v in VIOLATION.values() for t in (v if isinstance(v, tuple) else (v,))}
     probed.add("microvia_drill_out_of_range")
-    capped = {t: n for t, n in capped_types(report).items() if t in probed}
+    # a type at its limit cuts its own list short, and moves pairs to the
+    # types KiCad tests with it (kicad_cli.LINKED)
+    capped = {t: n for t, n in capped_types(report).items() if linked(t) & probed}
     assert not capped, f"KiCad stopped reporting {capped}: split the suite"
     counts = [0] * len(uuids)
     others = []

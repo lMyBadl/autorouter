@@ -122,6 +122,56 @@ def capped_types(report: dict) -> dict[str, int]:
     return {t: n for t, n in sorted(counts.items()) if n >= report_limit(t)}
 
 
+# KiCad tests some types in one routine, and a type at its limit changes what
+# that routine reports under the others (KiCad 10.0's DRC source, pcbnew/drc;
+# measured where marked):
+# - a pair of copper items is reported under the first of shorting_items,
+#   clearance and hole_clearance that it fails and whose limit has room
+#   (measured: past 199 shorts, the rest come back as clearance; past 499
+#   clearance violations, as hole_clearance); tracks_crossing is tested only
+#   while shorting_items or clearance has room, and the passes over tracks
+#   and zones are skipped once several of these types are at their limits;
+# - a footprint's pads are tested for padstack, padstack_invalid and
+#   through_hole_pad_without_hole together, skipped once padstack and
+#   through_hole_pad_without_hole are both at their limits.
+# A test checks its type's limit before it runs, and KiCad checks it again
+# when it reports, dropping the violation if another thread used the last
+# place in between: such a pair is then not tested for the later types
+# either (measured: of 151 pairs past the clearance limit, 146 to 149 came
+# back as hole_clearance).
+LINKED = (frozenset({"shorting_items", "clearance", "hole_clearance", "tracks_crossing", "zones_intersect"}),
+          frozenset({"padstack", "padstack_invalid", "through_hole_pad_without_hole"}))
+
+# Types whose tests read no tracks, vias or zone fills, so routing cannot
+# change them. silk_overlap compares silk with silk under KiCad's own rule;
+# a custom silk_clearance rule that applies off the silk layers brings in
+# copper too (measured: such a rule with no layer clause reports a track and
+# a via under a silk line, one limited to F.SilkS does not; see
+# kicad_dru.silk_rules_reach_copper). courtyards_overlap compares footprints'
+# courtyards (measured: tracks and vias across a courtyard give none, with or
+# without a courtyard_clearance rule).
+ROUTING_FREE = frozenset({"silk_overlap", "courtyards_overlap"})
+
+
+def linked(vtype: str) -> frozenset:
+    """The types KiCad tests together with this one (``LINKED``), itself
+    included."""
+    for group in LINKED:
+        if vtype in group:
+            return group
+    return frozenset({vtype})
+
+
+def cut_types(report: dict) -> set[str]:
+    """The types a DRC report may hold only some of, or may hold violations
+    of that KiCad would list under another type with room to spare: those at
+    their limit (``capped_types``) and the types linked to them."""
+    out: set[str] = set()
+    for t in capped_types(report):
+        out |= linked(t)
+    return out
+
+
 # ----------------------------------------------------------------- does KiCad accept a rules file?
 
 PROBE_NAME = "__autorouter_rules_probe__"

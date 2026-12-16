@@ -165,7 +165,14 @@ reports shape the harness:
   (`kicad_cli.report_limit`, measured with 150, 520, 600 and 700 of nine
   types). A 150-case scan reached it in review 10 and gave false
   thresholds, so the harness fails when a probed type reaches its limit.
-  The bench reads the same reports: see the README's bench pass criterion.
+- A type at its limit is no longer tested, so a pair that fails it goes
+  to the next type of the same routine that it fails (`kicad_cli.LINKED`,
+  from KiCad 10.0's DRC source: copper pairs go to the first of
+  `shorting_items`, `clearance` and `hole_clearance` with room; measured
+  both steps, review 12). A pair whose test ran just before the limit was
+  reached on another thread is dropped instead. So the harness also
+  fails when a type linked to a probed one reaches its limit, and the
+  bench reads the same reports: see the README's bench pass criterion.
 
 ### Rules files (`autorouter/io/kicad_dru.py`)
 

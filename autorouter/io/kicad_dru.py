@@ -500,6 +500,39 @@ def _constraint_value(c: Node, key: str):
     return text, parse_value(text)
 
 
+SILK_LAYERS = {"F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen"}
+
+
+def _rules(text: str):
+    """The file's (rule ...) nodes; None if it does not parse."""
+    try:
+        return list(parse("(dru " + strip_comments(text) + "\n)").nodes("rule"))
+    except SExprError:
+        return None
+
+
+def rule_severities(text: str) -> Optional[set[str]]:
+    """The severities the file's rules set for their violations, whatever
+    their constraints (a violation of a rule with none takes the board's
+    severity for its type); None if the file does not parse."""
+    rules = _rules(text)
+    if rules is None:
+        return None
+    return {str(r.value("severity")) for r in rules if r.value("severity") is not None}
+
+
+def silk_rules_reach_copper(text: str) -> bool:
+    """Whether a silk_clearance rule may apply to a layer other than a silk
+    layer: KiCad then tests silk against the copper there, tracks and vias
+    included (measured). Only a rule limited to F.SilkS or B.SilkS by its
+    (layer ...) clause cannot; a file that does not parse may."""
+    rules = _rules(text)
+    if rules is None:
+        return True
+    return any(str(r.value("layer")) not in SILK_LAYERS for r in rules
+               if any([str(a) for a in c.atoms()[:1]] == ["silk_clearance"] for c in r.nodes("constraint")))
+
+
 def parse_dru(text: str) -> DruResult:
     """Parse a rules file. Never raises for the file's content: what cannot be
     read is listed in ``unreadable`` (see load_dru), what is not supported
