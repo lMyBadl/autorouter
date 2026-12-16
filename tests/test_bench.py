@@ -1,6 +1,7 @@
 """Bench bookkeeping: matching DRC reports when items share a uuid, and DRC
 reports KiCad cut short."""
 
+import io
 import os
 import sys
 import tempfile
@@ -137,15 +138,77 @@ class LimitTests(unittest.TestCase):
         free = kicad_cli.ROUTING_FREE
         d = bench.diff_drc(base, routed, set(), free=free)
         self.assertEqual((d["new_warnings"], d["unsure_warnings_by_type"], d["routing_free"], d["at_least"],
-                          d["pass"]), (0, {}, ["silk_overlap"], [], True))
+                          d["free_changed"], d["pass"]), (0, {}, ["silk_overlap"], [], [], True))
         self.assertIsNone(bench.diff_drc(base, routed, set())["pass"])
-        # one naming an item the stripped board does not have is still new
+        # one naming an item the stripped board does not have is still new,
+        # and shows routing changed the type after all
         d = bench.diff_drc(base, routed, set(), base_uuids={f"silk_overlap-{k}" for k in range(199)}, free=free)
-        self.assertEqual((d["new_warnings"], d["pass"]), (1, False))
+        self.assertEqual((d["new_warnings"], d["free_changed"], d["pass"]), (1, ["silk_overlap"], False))
         # below the limit the reports are diffed as usual
-        d = bench.diff_drc(report(*many("silk_overlap", range(3), "warning")),
-                           report(*many("silk_overlap", range(1, 4), "warning")), set(), free=free)
-        self.assertEqual((d["new_warnings"], d["pass"]), (1, False))
+        three = report(*many("silk_overlap", range(3), "warning"))
+        d = bench.diff_drc(three, report(*many("silk_overlap", range(1, 4), "warning")), set(), free=free)
+        self.assertEqual((d["new_warnings"], d["routing_free"], d["free_changed"], d["pass"]),
+                         (1, [], ["silk_overlap"], False))
+        d = bench.diff_drc(three, report(*many("silk_overlap", range(2), "warning")), set(), free=free)
+        self.assertEqual((d["new_warnings"], d["free_changed"], d["pass"]), (0, ["silk_overlap"], True))
+        d = bench.diff_drc(three, three, set(), free=free)
+        self.assertEqual((d["free_changed"], d["pass"]), ([], True))
+        # only routing-free types are evidence against the measurement
+        d = bench.diff_drc(three, report(*many("silk_overlap", range(1, 4), "warning")), set())
+        self.assertEqual((d["new_warnings"], d["free_changed"]), (1, []))
+
+    def test_a_routing_free_type_at_its_limit_in_one_report_only(self):
+        """Routing cannot change how many of a routing-free type there are
+        either, so one at its limit in one report only is diffed like any
+        other type, and the change is reported (review 13)."""
+        free = kicad_cli.ROUTING_FREE
+        few = many("silk_overlap", range(150), "warning")
+        full = report(*many("silk_overlap", range(199), "warning"))
+        # at its limit after routing only: those listed then are new, and
+        # KiCad may have dropped more
+        d = bench.diff_drc(report(*few), full, set(), free=free)
+        self.assertEqual((d["new_warnings"], d["at_least"], d["more_warnings"], d["routing_free"],
+                          d["free_changed"], d["pass"]), (49, ["silk_overlap"], True, [], ["silk_overlap"], False))
+        self.assertEqual(bench.diff_drc(report(*few), full, set())["free_changed"], [])
+        # allowlisted, they are allowed, and those dropped can be warnings only
+        d = bench.diff_drc(report(*few), full, {"silk_overlap"}, free=free)
+        self.assertEqual((d["new_warnings"], d["allowlisted"], d["at_least"], d["free_changed"], d["pass"]),
+                         (0, {"silk_overlap": 49}, ["silk_overlap"], ["silk_overlap"], True))
+        self.assertIsNone(bench.diff_drc(report(*few), full, {"silk_overlap"}, free=free,
+                                         rule_severities={"error"})["pass"])
+        # at its limit before routing only: one listed only after routing may
+        # be among those KiCad dropped before
+        d = bench.diff_drc(full, report(*few), set(), free=free)
+        self.assertEqual((d["new_warnings"], d["unsure_warnings_by_type"], d["at_least"], d["free_changed"],
+                          d["pass"]), (0, {}, [], ["silk_overlap"], True))
+        d = bench.diff_drc(full, report(*few, *many("silk_overlap", [300], "warning")), set(), free=free)
+        self.assertEqual((d["new_warnings"], d["unsure_warnings_by_type"], d["routing_free"], d["free_changed"],
+                          d["pass"]), (0, {"silk_overlap": 1}, [], ["silk_overlap"], None))
+
+    def test_the_report_names_routing_free_types_routing_changed(self):
+        free = kicad_cli.ROUTING_FREE
+        few = report(*many("silk_overlap", range(150), "warning"))
+        full = report(*many("silk_overlap", range(199), "warning"))
+        rows = []
+        for board, base, routed in (("changed", few, full), ("same", full, full)):
+            r = bench.diff_drc(base, routed, set(), free=free)
+            r.update(board=board, engine="original", layers=2, completion=1.0, routing_only=True,
+                     unconnected_base_from="drc", unconnected_routed_from="drc",
+                     vias={"total": 0}, wirelength_ratio=None, wirelength_nets=None,
+                     feasibility={"worst_ratio": 0, "worst_cut": "-", "overflow_cuts": 0, "cuts": 0,
+                                  "plane_layers": []},
+                     flashing={"conditional": 0}, load={"text_runs": 0, "seconds": 0})
+            rows.append(r)
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(bench, "OUT", out), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            bench.write_report(rows)
+            with open(os.path.join(out, "results.md"), encoding="utf-8") as f:
+                text = f.read()
+        changed, same = (next(ln for ln in text.splitlines() if ln.startswith(f"| {b} |")) for b in ("changed", "same"))
+        self.assertIn("silk_overlap: 150→199 |", changed)
+        self.assertIn("silk_overlap: 199→199 (routing-free) |", same)
+        self.assertIn("which routing should not cause (diffed like the others): changed original: silk_overlap.",
+                      text)
 
     def test_the_verdict_is_unknown_while_a_type_that_counts_is_cut_short(self):
         base = report(*many("track_dangling", range(198), "warning"))
