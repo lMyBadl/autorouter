@@ -12,6 +12,9 @@ Later milestones add: native, freerouting.
 Results go to bench/out/results.md and results.json; `text` writes
 bench/out/text.md and text.json. Run `text` with KiCad's Python to check
 each text against its own obstacle (pcbnew), not just against all of them.
+Run `run` with KiCad's Python too: KiCad's DRC lists at most 499
+unconnected items, and pcbnew counts those past it; elsewhere they show as
+a lower bound and the completion as unknown.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ import sys
 import time
 import tomllib
 import uuid
+from typing import Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -103,13 +107,17 @@ def _write_board(dst_pcb: str, text: str, src_pcb: str):
             shutil.copyfile(s, os.path.splitext(dst_pcb)[0] + ext)
 
 
-def cached_drc(pcb: str) -> dict:
+def _cache_key(pcb: str) -> str:
     key_src = _read(pcb)
     for ext in (".kicad_pro", ".kicad_dru"):
         p = os.path.splitext(pcb)[0] + ext
         if os.path.exists(p):
             key_src += ext + _read(p)
-    key = hashlib.sha1((kicad_cli.version() + key_src).encode("utf-8")).hexdigest()
+    return hashlib.sha1((kicad_cli.version() + key_src).encode("utf-8")).hexdigest()
+
+
+def cached_drc(pcb: str) -> dict:
+    key = _cache_key(pcb)
     os.makedirs(CACHE, exist_ok=True)
     cp = os.path.join(CACHE, key + ".json")
     if os.path.exists(cp):
@@ -119,6 +127,50 @@ def cached_drc(pcb: str) -> dict:
     with open(cp, "w", encoding="utf-8") as f:
         json.dump(rep, f)
     return rep
+
+
+def unconnected_count(pcb: str) -> Optional[int]:
+    """All the board's unconnected items, zones refilled as kicad-cli's DRC
+    refills them, counted with pcbnew; None without KiCad's Python.
+
+    kicad-cli's DRC lists at most 499 (``kicad_cli.report_limit``). pcbnew's
+    count is the length of that list wherever the list is shorter (every
+    report of the bench boards, measured) and goes on past it
+    (tests/test_bench.py)."""
+    if pcbnew is None:
+        return None
+    cp = os.path.join(CACHE, _cache_key(pcb) + ".unconnected.json")
+    if os.path.exists(cp):
+        with open(cp, encoding="utf-8") as f:
+            return json.load(f)["unconnected"]
+    n = pcbnew_unconnected(pcb)
+    os.makedirs(CACHE, exist_ok=True)
+    with open(cp, "w", encoding="utf-8") as f:
+        json.dump({"unconnected": n}, f)
+    return n
+
+
+def pcbnew_unconnected(pcb: str) -> int:
+    """pcbnew's count of the unconnected items (ratsnest edges shown) once
+    the zones are refilled."""
+    b = pcbnew.LoadBoard(pcb)
+    b.BuildConnectivity()
+    pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    b.BuildConnectivity()
+    c = b.GetConnectivity()
+    c.RecalculateRatsnest()
+    return c.GetUnconnectedCount(True)
+
+
+def unconnected(pcb: str, report: dict) -> tuple[Optional[int], str]:
+    """The board's unconnected items and where the number comes from: the
+    DRC report's list when it is shorter than KiCad's limit, else pcbnew's
+    count, else None (the list was cut short and pcbnew is missing)."""
+    n = len(report["unconnected_items"])
+    if n < kicad_cli.report_limit(kicad_cli.UNCONNECTED):
+        return n, "drc"
+    exact = unconnected_count(pcb)
+    return (exact, "pcbnew") if exact is not None else (None, "capped")
 
 
 def item_key(i: dict) -> tuple:
@@ -135,10 +187,23 @@ def vkey(v: dict) -> tuple:
 
 def diff_drc(base: dict, routed: dict, allowlist: set[str]) -> dict:
     """New violations: routed minus base, counted as multisets, so a second
-    violation between items KiCad cannot tell apart still counts."""
+    violation between items KiCad cannot tell apart still counts.
+
+    KiCad's DRC reports at most a limit of each type and drops the rest
+    (``kicad_cli.capped_types``), and which ones it keeps can differ between
+    two boards. A type at its limit in the base report is not diffed: the
+    base lists only some of them, so no routed one can be called new
+    (``unknown``). At its limit in the routed report alone, each one the
+    base does not have is new, and there may be more (``at_least``). So the
+    counts are new violations for certain, and ``pass`` is True only when no
+    type that would fail the board is at its limit in either report; None
+    when that cannot be told."""
+    cb, cr = kicad_cli.capped_types(base), kicad_cli.capped_types(routed)
     left = _count(vkey(v) for v in base["violations"])
     new = []
     for v in routed["violations"]:
+        if v["type"] in cb:
+            continue
         k = vkey(v)
         if left.get(k, 0) > 0:
             left[k] -= 1
@@ -149,9 +214,21 @@ def diff_drc(base: dict, routed: dict, allowlist: set[str]) -> dict:
     allowed = [v for v in warns if v["type"] in allowlist]
     bad_warns = [v for v in warns if v["type"] not in allowlist]
     by_type = lambda vs: dict(sorted(_count(v["type"] for v in vs).items()))
+    nb = _count(v["type"] for v in base["violations"])
+    nr = _count(v["type"] for v in routed["violations"])
+    capped = {t: [nb.get(t, 0), nr.get(t, 0)] for t in sorted(set(cb) | set(cr)) if t != kicad_cli.UNCONNECTED}
+
+    def fails(t):        # would a new violation of this type fail the board?
+        sev = {v["severity"] for v in (*base["violations"], *routed["violations"]) if v["type"] == t}
+        return t not in allowlist or "error" in sev
+    certain = bool(errors or bad_warns)
     return {"new_errors": len(errors), "new_errors_by_type": by_type(errors),
             "new_warnings": len(bad_warns), "new_warnings_by_type": by_type(bad_warns),
             "allowlisted": by_type(allowed),
+            "capped": capped,
+            "unknown": [t for t in capped if t in cb],
+            "at_least": [t for t in capped if t not in cb],
+            "pass": False if certain else (None if any(fails(t) for t in capped) else True),
             "unconnected_base": len(base["unconnected_items"]),
             "unconnected_routed": len(routed["unconnected_items"])}
 
@@ -240,28 +317,34 @@ def bench_board(name: str, engines: list[str], cfg, pool) -> list[dict]:
 
     base = base_f.result()
     allow = set(cfg["bench"].get("warning_allowlist", []))
+    # KiCad lists at most 499 unconnected items; past that, pcbnew counts them
+    base_unc, base_src = unconnected(stripped, base)
     results = []
     for eng, (p, text, rt, fut) in routed.items():
         rep = fut.result()
         d = diff_drc(base, rep, allow)
+        d["unconnected_base"], d["unconnected_base_from"] = base_unc, base_src
+        d["unconnected_routed"], d["unconnected_routed_from"] = unconnected(p, rep)
         # routed copper for the metrics below (no obstacles involved): the raw reader
         rboard, _ = read_board(text, p)
         index = item_index(rboard)
-        incomplete = {n for u in rep["unconnected_items"] for i in u["items"] for n in item_nets(index, i)}
-        nets = [n for n in demand_nets(rboard, rules, skip) if n not in incomplete]
-        wl = wirelength(rboard, nets)
+        if d["unconnected_routed_from"] == "drc":
+            incomplete = {n for u in rep["unconnected_items"] for i in u["items"] for n in item_nets(index, i)}
+            nets = [n for n in demand_nets(rboard, rules, skip) if n not in incomplete]
+            wl = wirelength(rboard, nets)
+        else:           # the list of unconnected items was cut short: which nets are done is not known
+            wl = None
         w = feas.worst
-        base_unc = d["unconnected_base"]
-        completion = 1.0 if base_unc == 0 else 1 - d["unconnected_routed"] / base_unc
+        unc_b, unc_r = d["unconnected_base"], d["unconnected_routed"]
+        completion = None if unc_b is None or unc_r is None else 1.0 if unc_b == 0 else 1 - unc_r / unc_b
         results.append({
             "board": name, "engine": eng, "layers": len(sboard.copper),
-            "completion": round(completion, 4), **d,
-            "pass": d["new_errors"] == 0 and d["new_warnings"] == 0,
+            "completion": None if completion is None else round(completion, 4), **d,
             "vias": via_stats(rboard),
             "flashing": flashing_cost(rboard),
-            "wirelength_ratio": round(wl.ratio, 3) if wl.total_reference else None,
-            "wirelength_nets": len(wl.per_net),
-            "worst_wirelength": [(n, round(r / 1e6, 2), round(f / 1e6, 2)) for n, r, f in wl.worst(10)],
+            "wirelength_ratio": round(wl.ratio, 3) if wl and wl.total_reference else None,
+            "wirelength_nets": len(wl.per_net) if wl else None,
+            "worst_wirelength": [(n, round(r / 1e6, 2), round(f / 1e6, 2)) for n, r, f in wl.worst(10)] if wl else [],
             "feasibility": {"worst_ratio": round(w.ratio, 3) if w else None,
                             "worst_cut": f"{w.axis}={w.pos_mm:.0f}mm" if w else None,
                             "overflow_cuts": feas.overflow, "cuts": len(feas.cuts),
@@ -446,23 +529,40 @@ def write_report(rows: list[dict]):
     with open(os.path.join(OUT, "results.json"), "w", encoding="utf-8") as f:
         json.dump(rows, f, indent=1)
     lines = ["| board | engine | Cu | completion | unconnected (stripped→routed) | new errors | "
-             "new warnings | allowlisted | vias | wirelength ratio | feasibility worst (cut) | "
-             "overflow cuts | pass |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "new warnings | allowlisted | at KiCad's report limit (stripped→routed) | vias | "
+             "wirelength ratio | feasibility worst (cut) | overflow cuts | pass |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         fe = r["feasibility"]
+        wl = (f"{r['wirelength_ratio'] if r['wirelength_ratio'] is not None else '-'} ({r['wirelength_nets']} nets)"
+              if r["wirelength_nets"] is not None else "- (unconnected list cut short)")
         lines.append(
-            f"| {r['board']} | {r['engine']} | {r['layers']} | {r['completion']:.1%} | "
-            f"{r['unconnected_base']}→{r['unconnected_routed']} | {r['new_errors']} "
-            f"{_fmt_types(r['new_errors_by_type'])} | {r['new_warnings']} {_fmt_types(r['new_warnings_by_type'])} | "
-            f"{_fmt_types(r['allowlisted']) or '-'} | {r['vias']['total']} | "
-            f"{r['wirelength_ratio'] if r['wirelength_ratio'] is not None else '-'} "
-            f"({r['wirelength_nets']} nets) | {fe['worst_ratio']} ({fe['worst_cut']}) | "
-            f"{fe['overflow_cuts']}/{fe['cuts']} | {'yes' if r['pass'] else 'NO'} |")
+            f"| {r['board']} | {r['engine']} | {r['layers']} | "
+            f"{'-' if r['completion'] is None else format(r['completion'], '.1%')} | "
+            f"{_fmt_unc(r, 'base')}→{_fmt_unc(r, 'routed')} | "
+            f"{_fmt_new(r['new_errors'], r['new_errors_by_type'], r['at_least'])} | "
+            f"{_fmt_new(r['new_warnings'], r['new_warnings_by_type'], r['at_least'])} | "
+            f"{_fmt_types(r['allowlisted']) or '-'} | "
+            f"{', '.join(f'{t}: {b}→{n}' for t, (b, n) in r['capped'].items()) or '-'} | {r['vias']['total']} | "
+            f"{wl} | {fe['worst_ratio']} ({fe['worst_cut']}) | "
+            f"{fe['overflow_cuts']}/{fe['cuts']} | {_fmt_pass(r['pass'])} |")
+    limit = kicad_cli.report_limit(kicad_cli.UNCONNECTED)
+    counted, seen = [], set()           # counts pcbnew made; each stripped board once
+    for r in rows:
+        if r["unconnected_base_from"] == "pcbnew" and r["board"] not in seen:
+            counted.append(f"{r['board']} stripped: {r['unconnected_base']}")
+        if r["unconnected_routed_from"] == "pcbnew":
+            counted.append(f"{r['board']} {r['engine']}: {r['unconnected_routed']}")
+        seen.add(r["board"])
     flash = [f"{r['board']}: {r['flashing']['unflashed']}/{r['flashing']['conditional']} without copper; "
              f"blanket rule +{r['flashing']['blanket_mm2']} mm², pour rule +{r['flashing']['pour_mm2']} mm²"
              for r in rows if r["engine"] == "original" and r["flashing"]["conditional"]]
-    notes = ["", "Remove-unused-layers pads and vias, (item, layer) pairs (docs/design.md, Flashing): "
+    notes = ["", f"KiCad's DRC reports at most {kicad_cli.REPORT_LIMIT} violations of a type in a run "
+             f"({limit} clearance violations and unconnected items) and drops the rest; a type at its "
+             "limit is not diffed where the stripped board has it, and its new count is a lower "
+             "bound (≥) where only the routed board has it. Unconnected items past the limit, counted "
+             "with pcbnew (≥ where pcbnew is missing): " + ("; ".join(counted) or "none"),
+             "", "Remove-unused-layers pads and vias, (item, layer) pairs (docs/design.md, Flashing): "
              + ("; ".join(flash) or "none on these boards"),
              "", "Copper text checked against kicad-cli's drawing on loading (runs, seconds to load): " + "; ".join(
                  f"{r['board']}: {r['load']['text_runs']}, {r['load']['seconds']} s"
@@ -484,6 +584,22 @@ def _fmt_own(own) -> str:
 
 def _fmt_types(d: dict) -> str:
     return "(" + ", ".join(f"{k}: {v}" for k, v in d.items()) + ")" if d else ""
+
+
+def _fmt_new(n: int, by_type: dict, at_least: list) -> str:
+    """A count of new violations; ≥ where a type was cut short in the routed report."""
+    ge = lambda t: "≥" if t in at_least else ""
+    total = ("≥" if any(t in at_least for t in by_type) else "") + str(n)
+    return total + (" (" + ", ".join(f"{t}: {ge(t)}{c}" for t, c in by_type.items()) + ")" if by_type else "")
+
+
+def _fmt_unc(r: dict, key: str) -> str:
+    n = r["unconnected_" + key]
+    return f"≥{kicad_cli.report_limit(kicad_cli.UNCONNECTED)}" if n is None else str(n)
+
+
+def _fmt_pass(p) -> str:
+    return "yes" if p else "unknown" if p is None else "NO"
 
 
 def main(argv=None):

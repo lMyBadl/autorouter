@@ -74,7 +74,9 @@ def upgrade(pcb_path: str, timeout: Optional[float] = DEFAULT_TIMEOUT) -> None:
 
 def drc(pcb_path: str, out_json: str, refill_zones: bool = True, save_board: bool = False,
         severity_all: bool = True, timeout: Optional[float] = DEFAULT_TIMEOUT) -> dict:
-    """Run DRC; return the parsed JSON report."""
+    """Run DRC; return the parsed JSON report. It may hold only some of the
+    violations of a type, and only some unconnected items: see
+    ``capped_types``."""
     args = [find_kicad_cli(), "pcb", "drc", "--format", "json", "--units", "mm", "-o", out_json]
     if severity_all:
         args.append("--severity-all")
@@ -86,6 +88,38 @@ def drc(pcb_path: str, out_json: str, refill_zones: bool = True, save_board: boo
     _run(args, ok_codes=(0, 5), timeout=timeout)
     with open(out_json, encoding="utf-8") as f:
         return json.load(f)
+
+
+# KiCad 10.0.8's DRC reports at most this many violations of one type in a
+# run, and drops the rest without a word (in the report, the exit code or the
+# output). Measured with kicad-cli on boards with 150, 600 and 700 of each:
+# hole_clearance, hole_to_hole, track_width, track_dangling, via_dangling,
+# courtyards_overlap and silk_overlap stop at 199; clearance and the
+# unconnected items at 499. KiCad's DRC sets these limits per violation code.
+REPORT_LIMIT = 199
+REPORT_LIMITS = {"clearance": 499, "unconnected_items": 499}
+UNCONNECTED = "unconnected_items"     # the report's list of unconnected items, as a type
+
+
+def report_limit(vtype: str) -> int:
+    """How many violations of this type KiCad's DRC reports at most in a run.
+    A type not measured is taken to have the usual limit: if its real limit
+    is higher, a complete list of 199 or more is taken as cut short, which
+    only costs an answer, never gives a wrong one."""
+    return REPORT_LIMITS.get(vtype, REPORT_LIMIT)
+
+
+def capped_types(report: dict) -> dict[str, int]:
+    """The types a DRC report may hold only some of, with the count it holds:
+    those that reached ``report_limit``. The unconnected items count as the
+    type ``UNCONNECTED``. A type with exactly its limit is listed too: the
+    report cannot tell a complete list from a cut one."""
+    counts: dict[str, int] = {}
+    for v in report.get("violations", []):
+        t = v.get("type")
+        counts[t] = counts.get(t, 0) + 1
+    counts[UNCONNECTED] = len(report.get("unconnected_items", []))
+    return {t: n for t, n in sorted(counts.items()) if n >= report_limit(t)}
 
 
 # ----------------------------------------------------------------- does KiCad accept a rules file?

@@ -160,9 +160,12 @@ reports shape the harness:
   So a check that another hides is probed with values that break it alone
   (HX_3), and a plated-hole case counts both `clearance` and
   `hole_clearance`, since either check can be the one reported.
-- KiCad reports at most 199 violations of a type per run and drops the rest
-  silently. A 150-case scan reached it in review 10 and gave false
-  thresholds, so the harness fails when a probed type reaches 199.
+- KiCad reports at most 199 violations of a type per run, 499 clearance
+  violations and unconnected items, and drops the rest silently
+  (`kicad_cli.report_limit`, measured with 150, 520, 600 and 700 of nine
+  types). A 150-case scan reached it in review 10 and gave false
+  thresholds, so the harness fails when a probed type reaches its limit.
+  The bench reads the same reports: see the README's bench pass criterion.
 
 ### Rules files (`autorouter/io/kicad_dru.py`)
 
