@@ -150,11 +150,11 @@ and VE_2 failed with the span left out).
 **How these values are checked.** Every case is in `tests/drc_probe.py`. It
 compares our value with KiCad's DRC at that value and 1 µm past it (under a
 minimum, over a maximum). There are 92 synthetic cases; 113 on NPTH pads in
-every form KiCad treats differently, against tracks, vias, SMD and
-thru-hole pads and each other (`npth_suite`); 21 on plated holes where
-their item has no copper (`plated_hole_suite`), all on the synthetic rules;
-and 16 more on the vme-wren and jetson demo rules. Two things in KiCad's
-reports shape the harness:
+every form KiCad treats differently, against tracks, vias, SMD and thru-hole
+pads and each other (`npth_suite`); 21 on plated holes where their item has
+no copper (`plated_hole_suite`), all on the synthetic rules; and 16 more on
+the vme-wren and jetson demo rules. Two things in KiCad's reports shape the
+harness:
 
 - KiCad reports one violation per pair of items, the first check that fails.
   So a check that another hides is probed with values that break it alone
@@ -163,8 +163,8 @@ reports shape the harness:
 - KiCad reports at most 199 violations of a type per run, 499 clearance
   violations and unconnected items, and drops the rest silently
   (`kicad_cli.report_limit`, measured with 150, 520, 600 and 700 of nine
-  types). A 150-case scan reached it in review 10 and gave false
-  thresholds, so the harness fails when a probed type reaches its limit.
+  types). A 150-case scan reached it in review 10 and gave false thresholds,
+  so the harness fails when a probed type reaches its limit.
 - A type at its limit is no longer tested, so a pair that fails it goes
   to the next type of the same routine that it fails (`kicad_cli.LINKED`,
   from KiCad 10.0's DRC source: copper pairs go to the first of
@@ -333,14 +333,13 @@ takes from the first pad it gives that number (see "Text variables"), so the
 pads stay, keeping what decides their number: an NPTH pad stays NPTH with its
 layers (the dot the size of its drill), and a pad written without copper keeps
 its layers (as SMD: KiCad puts a thru-hole pad on every copper layer whatever
-is written, see Pad copper).
-KiCad numbers neither and draws no copper for either (measured). Every other
-pad is a dot on F.Cu with its number as written, even an empty one
-(pic_programmer has two such thru-hole pads; the bench found that round 7's
-first draft took them for unnumbered, so off copper, and kicad-cli drew two
-flashes more than the copy counted). The dots are flashes, which text never
-is: each drawing's flashes on F.Cu must be exactly the dots (else the run
-stops), and are then left out.
+is written, see Pad copper). KiCad numbers neither and draws no copper for
+either (measured). Every other pad is a dot on F.Cu with its number as
+written, even an empty one (pic_programmer has two such thru-hole pads; the
+bench found that round 7's first draft took them for unnumbered, so off
+copper, and kicad-cli drew two flashes more than the copy counted). The dots
+are flashes, which text never is: each drawing's flashes on F.Cu must be
+exactly the dots (else the run stops), and are then left out.
 
 *What must hold.* The obstacles must hold DRC's own shape of every text,
 which lies within kicad-cli's drawing of it to 1 nm (measured: stroke,
@@ -436,23 +435,23 @@ small: layers of up to 900 texts with up to 60 places, each holding up to
 six copies by random texts, took up to 49 further runs
 (`test_runs_tell_many_stacks_apart`, which checks the bound on 300 such
 layers). Real stacks are not random: a label pasted on itself has the same
-box twice, labels that share their first letters the same left end, so
-they are next to each other in box order and their numbers differ in one
-bit, which takes no further run (`test_labels_on_labels_take_no_further_run`:
-40 random layers of labels with such pairs, none; numbered in file order,
-over 30 of them took some). Review 9 found the bound left out of round 8's
-notes, which gave only the two-text case. Round 7 credited a place
-only where every run drew all or none of its copies, so a label pasted
-twice became strays: obstacles with no text, which kept the layer's
-caveats and widened neither text (review 8).
-`test_runs_tell_stacked_outlines_apart` checks every way up to three copies
-at each of two places can come from up to 7 texts (over 25,000 layouts) and
-the bound for two texts' copies; `test_runs_tell_many_stacks_apart` random
-layers of up to 900 texts with up to six copies at a place;
-`test_counts_that_do_not_add_up` drawings whose counts do not fit;
-`test_stacked_labels_across_the_axis` the axis board with TWICE pasted on
-itself and AB1 on AB2 (seven places with two copies; no further run, where
-file order took two), each text's obstacle holding what it draws alone.
+box twice, labels that share their first letters the same left end, so they
+are next to each other in box order and their numbers differ in one bit,
+which takes no further run (`test_labels_on_labels_take_no_further_run`: 40
+random layers of labels with such pairs, none; numbered in file order, over
+30 of them took some). Review 9 found the bound left out of round 8's notes,
+which gave only the two-text case. Round 7 credited a place only where every
+run drew all or none of its copies, so a label pasted twice became strays:
+obstacles with no text, which kept the layer's caveats and widened neither
+text (review 8). `test_runs_tell_stacked_outlines_apart` checks every way up
+to three copies at each of two places can come from up to 7 texts (over
+25,000 layouts) and the bound for two texts' copies;
+`test_runs_tell_many_stacks_apart` random layers of up to 900 texts with up
+to six copies at a place; `test_counts_that_do_not_add_up` drawings whose
+counts do not fit; `test_stacked_labels_across_the_axis` the axis board with
+TWICE pasted on itself and AB1 on AB2 (seven places with two copies; no
+further run, where file order took two), each text's obstacle holding what
+it draws alone.
 
 Moves stay within a quadrant because KiCad draws text moved there exactly as
 in place, moved; across an axis it does not (measured with kicad-cli 10.0.8
@@ -795,6 +794,258 @@ row on vme-wren shows exactly this difference. For M7/M8:
 - Meanders the router adds should be written as tuning patterns, so that KiCad
   measures them as it does its own.
 - Which fields of the node KiCad's DRC reads is still to be measured.
+
+## Writing a board: KiCad's coordinate limits
+
+KiCad keeps coordinates as 32-bit integers of nanometres and does most of its
+arithmetic on them unchecked. Measured on 10.0.9 (reviews 14 and 15),
+with `pcbnew.LoadBoard` under the guard below and with kicad-cli's DRC, both
+on the hidden desktop; `tests/test_kicad_limits.py` checks each against the
+KiCad installed:
+
+- A value past ±(2³¹ − 11) nm (`kicad_pcb.COORD_LIMIT`) is read as that value.
+- **A track or via whose copper crosses 2³¹ loads with nothing reported, but
+  its bounding box wraps around** (a 0.25 mm track ending at 2³¹ − 11: a box
+  from −2,147,358,658 to 2,143,358,637, which does not hold its end). With
+  nets fixed by pads, kicad-cli's DRC then misses a via shorted to a track
+  on each side of each axis, on +x and +y reports a clearance error between
+  two pads about 1.4 mm apart, and exits 0. The review of round 14 predicted
+  this from KiCad's plain integer bounding boxes; loading alone had shown
+  nothing.
+- An arc whose copper, rounded ends included, crosses 2³¹, or that spans
+  more than 2³¹ − 1, is read as an arc, but pcbnew asserts "Overflow
+  converting value … to int" and logs "Overflow in rescale" (an arc of radius
+  0.15 mm and width 0.25 mm centred within 0.1 µm of the limit; a half circle
+  of radius 1,074 mm at the origin, where 1,073 mm is clean). kicad-cli loads
+  such a board with no window, no output and exit status 0, and its DRC found
+  4 copper slivers on the 1,074 mm half circle (none at 1,073 mm): kicad-cli
+  gives no sign of KiCad's assertions.
+- An arc is read as a straight segment if its points are on a line (or its
+  mid point is one of its ends), or if its centre, as KiCad works it out in
+  floating point, is past about ±(2³¹ − 100): to 1 nm, the last centre kept is
+  2³¹ − 101 on +y, −(2³¹ − 100) on −y and −x, and on +x 2³¹ − 99 for radii of
+  50 nm to 5 mm and 2³¹ − 104 for 0.5 m.
+
+The router's numbers are Python integers, so nothing stops it drawing past
+these, and KiCad's answers past them are wrong without a sign. **The writer
+(`track_text`, `via_text`, so `add_routing` and every command that writes a
+board) keeps every item's copper within ±`COPPER_LIMIT` = ±(2³⁰ − 1) nm,
+about ±1.07 m**, and refuses the item, naming it, otherwise. An item's copper
+is a segment's ends, a via's centre or an arc's whole circle (which holds
+the arc), grown by half its width, or half the larger of a via's size and
+drill, rounded up as KiCad rounds a width; an arc's points must also not be
+on a line (`arc_fits`, exact: integers, the centre as a fraction). The limit
+is not KiCad's edge less a measured margin: within it, the sum or difference
+of any two such values (a box's size, a coordinate grown by a clearance up to
+the limit) fits 32 bits, so no arithmetic of that kind can wrap, and it holds
+the arc conditions above (a diameter at most 2³¹ − 2, a centre far inside
+KiCad's bound). Measured: at the limit, on each side of each axis, pcbnew
+gives every item a box that holds it and kicad-cli's DRC finds exactly what it
+finds at the origin. It refuses only copper more than about a metre from the
+origin. The editor plugin (M6) will send the same numbers through the IPC
+API, and is to apply the same check first.
+
+Items read from a board and written back unchanged keep the fields the
+model does not read (a via's padstack sizes per layer) verbatim; those are
+not checked, as KiCad wrote them. Reading does not check the limit yet:
+kicad-cli's answers about a board with copper past it (its text check, its
+DRC) are as untrustworthy as the board, so loading is to refuse such a board
+(an M2 task).
+
+## Running KiCad's Python unattended
+
+KiCad's Python stops a script to wait for a click in three ways, all through
+wxWidgets (`tests/kicad_python.py` has the details):
+
+- a log message (a missing font) shown as a modal "Message" box, once other
+  boards have been loaded in the process (10.0.8, the Feather demo);
+- a failed assertion shown as a "wxWidgets Debug Alert" (10.0.9);
+- a message logged on one of KiCad's worker threads, which wxWidgets holds
+  until the main thread flushes the log and otherwise shows, one box each,
+  as the process ends (10.0.9: KiCad logs each overflow warning and assertion
+  on the main thread and again on a worker; a probe that loaded 400 random
+  arcs left 13 boxes at its exit).
+
+The guard makes a wxPython application that logs assertions, sends the log
+to stderr, and flushes the workers' messages before every check and at the
+exit; with that, the workers' copies reach the guard and no box appears
+(`tests/test_kicad_python.py`). An assertion or an "Overflow in rescale"
+warning is a problem, and whatever KiCad computed in the same call is not
+trusted, so the check it came in fails (`no_problems`, and each test under
+`python -m unittest`), and a process that exits with one that no check saw
+exits with status 1. The application leaves Ctrl+C to Python
+(`clearSigInt=False`): wxPython's default hands it to Windows, which ends the
+process at once, skipping `finally` blocks, temporary-directory cleanup and
+that exit check (so it was from round 14 until review 15 found it). A
+worker's message logged after the guard's exit handler still becomes a box
+(measured with a later exit handler: the log target, logging switched off or
+no handler made no difference); nothing in the repository logs then.
+
+kicad-cli is another process, and the guard does not reach it. It gives no
+sign of KiCad's assertions (above), so the bench caches whatever report it
+writes; what keeps those reports sound is what kicad-cli is given: KiCad's
+own demos, and boards the writer wrote. A report is read only from a file
+the call had kicad-cli write, and only if the source it gives is the file
+name of the board it was asked about (`kicad_cli.drc`); that name is all a
+report says of its board. Until review 15 it was read from
+`<board>.drc.json`, so a run that exited as usual without writing a report
+would have returned, and the bench cached under the new board's key, the
+last run's. The key holds KiCad's version, the board's, project's and rules'
+text and the path kicad-cli is given, since copper text can show the file's
+name; a board whose files name the date, the time or the git commit is not
+cached, since text showing them draws otherwise later.
+
+So a run nobody watches also goes through `tests/hidden_desktop.py`, which
+starts the command on a desktop of its own that is never shown. Windows gives
+a new process its parent process's desktop, not the one its parent's thread
+is on (measured), so the desktop is set when the process is made, and
+kicad-cli and every other process the command starts are on it too.
+wxWidgets and pcbnew work there as on the screen.
+
+- **The first window ends the run.** A window that opens there with a title
+  or text is recorded, and the command and everything it started are ended
+  at once; the run fails. A window with neither (Windows' own input helpers)
+  is looked at again each time until it has one: review 15 found that one
+  given its title after it first showed was never looked at again. The
+  watcher takes one more look after the command ends, before it ends what is
+  left, so a box still open then fails the run too. Until review 15 the
+  launcher closed each window and let the run go on, but closing a box that
+  asks answers it (a Debug Alert closed is Cancel, which hides every later
+  assertion in that process), a Yes / No box does not close at all, and what
+  a run computes after a box is not trusted: a kicad-cli report written
+  after one would have been cached and reused by later runs. The bench also
+  writes each cache entry whole or not at all (a temporary file, then a
+  rename; a write that fails removes its temporary file), so a run ended in
+  the middle of one leaves none. The watcher is on the desktop before the
+  command is made, or nothing is made: a watcher that cannot join it raises
+  an error (until review 15 that showed as a window opening at 0.0 s).
+- **Ctrl+C ends the run as it ends a command run directly.** Ctrl+C at the
+  launcher, or the time limit (`--seconds`), gives the command a Ctrl+C and
+  `--grace` seconds (30) to finish, so its `finally` blocks, temporary
+  folders and the guard's exit check run; the job then ends what is left,
+  and a second Ctrl+C ends it at once. The command has a console of its own
+  (it is made with no window), and a process can be on one console only, so
+  a helper process attaches to the command's and sends the event there.
+  Measured: a process made with Ctrl+C turned off inherits it off and never
+  sees the event (Git Bash starts its processes so), so the launcher turns
+  it on in itself before it makes the command; with it on, a Python command
+  raised KeyboardInterrupt, ran its `finally` blocks and exit handlers and
+  exited 0 in 0.1 s. A command with no console (`pythonw`) is ended at once,
+  as are all of them at the first window, in the grace too; the run then
+  says it ended at the window (review 15's last version said the command had
+  finished). Until review 15 Ctrl+C at the launcher ended the job at once,
+  which skipped the command's cleanup.
+- **Nothing in the job outlives the launcher.** The command and its
+  processes are in a job object that ends them when its last handle closes,
+  and only the launcher holds one: they end when the run ends and when the
+  launcher process ends however it ends (its console closed, killed by a
+  parent's timeout). A process that leaves the job is another matter
+  (below). The command is made in the job, by the call that makes it
+  (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), so it is never outside it (suspended,
+  until it is known not to be a packaged app). Review 15's first launcher
+  made it suspended and then put it in the job, and a Ctrl+C between the two
+  calls, or the launcher killed there, would have left a suspended process
+  outside the job for good; a test now interrupts the launcher as the call
+  returns. A job that will not take the command fails the call, and nothing
+  is made (measured: error 1816, with an active-process limit reached).
+- **Packaged apps are refused before they run.** `py` from the Python
+  install manager is an app execution alias of a packaged app. Measured:
+  from a process `py` started, or any of its descendants, Windows will not
+  make it with the job list (access denied); from any other it makes it in
+  the job, but the `python.exe` it starts is not in the job. The launcher
+  makes the command suspended, in the job, asks Windows whether it is a
+  packaged app (`GetPackageFullName`) and refuses one before it runs an
+  instruction, naming the program to give instead; anything else is then let
+  run. Review 15's first fix went by the access denied error alone, which
+  only a process `py` started gets: the mutant run, started otherwise, found
+  it.
+- **Processes that leave the job are found by their desktop.** A packaged
+  app the command starts leaves the job as well: started the usual way by a
+  process in the job, `py` is made outside it, and so is the `python.exe` it
+  starts (measured). The final review of round 15 found that the left behind
+  check listed only the job's processes, so these went unseen, held the
+  output and outlived the run. Every process the command starts is on the
+  run's desktop, whatever starts it (a process made with no desktop named
+  gets its maker's; `py` and its `python.exe` were on it), and the desktop a
+  process was started on is in its startup parameters (`DesktopInfo`). So at
+  each look the watcher lists the processes made since the desktop was
+  (`NtQuerySystemInformation`, about 1.5 ms) and reads that of each new one
+  not in the job: one on the run's desktop is put back in the job
+  (`AssignProcessToJobObject`; measured to work for `py` and its
+  `python.exe`, whose own children are then in the job), named, and fails
+  the run, and the launcher keeps it open, so it ends at the end even if the
+  job did not take it. The report says which still ran then and were ended,
+  and which had finished on their own (round 16: it said "ended" of every
+  one, though one back in the job can run to its end, as the outer
+  launcher's `py` did), and it advises giving the program a packaged app
+  runs only when one of them is a packaged app (its package is read when it
+  is found): Windows may start other processes for the command, its crash
+  reporter say, which is not measured. Ending them looks again until a look
+  finds none, as one may start another meanwhile. Two things look like an
+  escape and are not, both measured: the command is listed 1 to 2 ms before
+  the job list has put it in the job (a child of a process in the job is in
+  it from the start, 300 of 300), so looks start once the command is made;
+  and a process that has ended is out of its job, so one whose exit status
+  is set is not counted (needed 4 times in 40 runs that made 2,000
+  short-lived processes; no escape was reported). Not found: a process that
+  ends before a look (nothing is left to end), one started on another
+  desktop as well (not hidden either), one the launcher cannot open (another
+  user's, elevated). And between leaving the job and the next look (50 ms) a
+  process is outside it, so ending the launcher then does not end it, nor
+  one the job would not take back (none has been seen). The tests make an
+  escape with a job that allows breakaway, and run the real `py` where it is
+  an alias. The desktop is read at its 64-bit offsets, which a 32-bit
+  process has too (tested with a SysWOW64 program), so the launcher needs a
+  64-bit Python.
+- **The desktop match is all that keeps a look off other programs.** Each
+  look opens every process of the user's made since the run began that is
+  not in the job; whether one is put in the job, and ended with the run,
+  comes down to comparing its startup desktop with the run's
+  (`_is_desktop`). A regression there that matched every desktop would end
+  every program the user starts during a run (an editor, a browser), so a
+  mutant that does it is never run as it is. What covers the comparison: a
+  table of names (station, case, a name one character longer), a test that a
+  process the test starts during a run, on its own desktop, outlives the run
+  and is not reported, as are another run's beside it, a refusal of an empty
+  desktop name (which every process started without one would match), and
+  round 16's mutants of the comparison (every desktop matching, the station
+  alone, the first 11 characters), run with a net: the copy under test may
+  act only on processes whose command line holds the copy's path or the
+  tests' marker, and records any other it would have taken, so the tests
+  fail and nothing else is touched. The name compared is the run's own: the
+  launcher's pid and a count taken under a lock. Without the lock (until the
+  final review of round 16), runs started from two threads at once could
+  take one name; `CreateDesktopW` opens a desktop that has the name, so
+  they would share it, and each would take the other's processes for ones
+  that left its job. A test holds the lock to see a name wait for it, and
+  takes 1,600 names from eight threads at once.
+- **Processes left behind fail the run.** A command that exits while
+  processes it started still run fails the run: each is named, then ended.
+  Console hosts do not count (`conhost.exe` serves the command's console and
+  is still in the job just after the command exits: 99 times in 100,
+  measured), and a process gets a second to finish exiting. Until review 15
+  they were ended without a word.
+- **The output is read without waiting.** The relay never makes a read that
+  waits: it looks at what the pipe holds and reads only that. A read that
+  waits would hold up whoever ends the run (a pipe end cannot be closed
+  under it: mutants that let processes outlive the job had hung the
+  launcher in its cleanup, on a close the C runtime holds until the pending
+  read returns), and it could not tell an output still open with nothing
+  coming from a destination slow to take what came (a console paused by a
+  selection, a slow reader, a slow disk). So the run waits for a slow
+  destination, and only an output still open and idle 5 s after the job
+  ended is held from outside the job: the run fails (`Result.held`), its
+  windows and exit status kept. Until review 15 a 5-second wait for the
+  relay gave that cause for a slow destination too, and its error replaced
+  the result.
+- **Only the standard handles are inherited.** The command inherits its
+  standard handles and no other handle of the launcher's (an explicit list,
+  as Python's `subprocess` passes): an earlier mutant, which left a refused
+  command suspended, showed why, as the suspended process held the pipes of
+  the launcher's caller open and the caller waited for their end until its
+  own time limit. The watcher is stopped before the desktop and job handles
+  close, so it never acts on a handle value Windows has given to the next
+  run.
 
 ## Identity
 

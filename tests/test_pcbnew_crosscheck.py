@@ -1011,7 +1011,7 @@ class SyntheticReproducible(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([sys.executable, os.path.join(ROOT, "tests", "fixtures", "make_synthetic.py"), d],
-                           check=True, capture_output=True)
+                           check=True, capture_output=True, timeout=600)
             with open(os.path.join(d, "synthetic.kicad_pcb"), "rb") as f:
                 fresh = f.read()
         with open(SYNTHETIC, "rb") as f:

@@ -1459,14 +1459,93 @@ def _check_extra(item) -> None:
                      f"{kind} without them (extra=()) instead")
 
 
+# KiCad keeps coordinates in 32-bit integers of nanometres and does most of
+# its arithmetic on them unchecked. Measured on KiCad 10.0.9 (reviews 14 and
+# 15: pcbnew under tests/kicad_python.py's guard, and kicad-cli, both
+# on tests/hidden_desktop.py's desktop; tests/test_kicad_limits.py checks
+# each against the KiCad installed):
+# - Loading reads a value past +-COORD_LIMIT (2**31 - 11) as that value.
+# - A track or via whose copper crosses 2**31 loads with no assertion, but its
+#   bounding box wraps around (a 0.25 mm track ending at 2**31 - 11: a box
+#   from -2147358658 to 2143358637), and kicad-cli's DRC then misses a via
+#   shorted to a track on each side of each axis, and on +x and +y reports a
+#   clearance error between two pads about 1.4 mm apart, with no sign of
+#   trouble.
+# - An arc whose copper crosses 2**31, or that spans more than 2**31 - 1,
+#   asserts in pcbnew ("Overflow converting ... to int", "Overflow in
+#   rescale"). kicad-cli loads it with no window, no output and exit status 0,
+#   and its DRC found 4 copper slivers on a half circle of radius 1,074 mm
+#   (none at 1,073 mm). An arc whose centre, as KiCad works it out in floating
+#   point, is past about +-(2**31 - 100) is read as a segment, as is one whose
+#   points are on a line.
+# kicad-cli's answers on such a board are wrong and say nothing of it, so the
+# writer keeps every item's copper within +-COPPER_LIMIT (2**30 - 1 nm, about
+# 1.07 m): then the sum or difference of two such values (a box's size, a
+# coordinate grown by a clearance up to the limit) fits 32 bits. Measured: at
+# the limit, on each side of each axis, kicad-cli's DRC reports what it
+# reports at the origin. An item's copper here is a segment's ends, a via's
+# centre or an arc's whole circle (which holds the arc), grown by half its
+# width, or half the larger of a via's size and drill, rounded up as KiCad
+# does.
+COORD_LIMIT = 2_147_483_637         # KiCad's, measured
+COPPER_LIMIT = 2 ** 30 - 1          # the writer's
+
+
+def _half(size: int, what: str) -> int:
+    """Half a width or size in nm, rounded up; a negative one is refused."""
+    if size < 0:
+        raise ValueError(f"{what} is {size} nm")
+    return (size + 1) // 2
+
+
+def _within(p: Pt, half: int, what: str) -> None:
+    """Refuse copper that reaches ``half`` around ``p`` past +-COPPER_LIMIT."""
+    for v, axis in zip(p, "xy"):
+        if abs(v) + half > COPPER_LIMIT:
+            raise ValueError(f"{what}: its copper reaches {abs(v) + half} nm from the origin in {axis}, past "
+                             f"the writer's limit of +-{COPPER_LIMIT} nm (kicad_pcb.COPPER_LIMIT)")
+
+
+def _xy_text(p: Pt) -> str:
+    return f"{fmt_mm(p[0] / 1e6)} {fmt_mm(p[1] / 1e6)}"
+
+
+def arc_fits(a: Pt, m: Pt, b: Pt, width: int) -> bool:
+    """Whether the writer takes the arc from a through m to b, ``width`` wide
+    (integer nm): its points not on a line, and its whole circle's copper
+    (radius plus half the width, rounded up) within +-COPPER_LIMIT on both
+    axes. Exact: integer arithmetic on the centre (ux / d, uy / d)."""
+    (ax, ay), (mx, my), (bx, by) = a, m, b
+    d = 2 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my))
+    lim = COPPER_LIMIT - (width + 1) // 2               # the circle's furthest reach
+    if d == 0 or width < 0 or lim < 0:
+        return False                    # on a line, or two of its points the same
+    sa, sm, sb = ax * ax + ay * ay, mx * mx + my * my, bx * bx + by * by
+    ux = sa * (my - by) + sm * (by - ay) + sb * (ay - my)
+    uy = sa * (bx - mx) + sm * (ax - bx) + sb * (mx - ax)
+    D = abs(d)
+    n = (ax * d - ux) ** 2 + (ay * d - uy) ** 2           # (radius * D) ** 2
+    for u in (ux, uy):
+        room = lim * D - abs(u)                           # D (lim - |centre|)
+        if room < 0 or n > room * room:                   # radius > lim - |centre|
+            return False
+    return True
+
+
 def track_text(t: Track, uid: str) -> str:
     _check_extra(t)
-    lines = ["\t(segment" if t.mid is None else "\t(arc",
-             f"\t\t(start {fmt_mm(t.start[0] / 1e6)} {fmt_mm(t.start[1] / 1e6)})"]
+    what = f"track {t.uuid or uid}"
+    half = _half(t.width, what + " width")
+    if t.mid is None:
+        _within(t.start, half, what + " start")
+        _within(t.end, half, what + " end")
+    elif not arc_fits(t.start, t.mid, t.end, t.width):
+        raise ValueError(f"{what}: an arc the writer refuses: its points on a line, or its circle's copper "
+                         f"past +-{COPPER_LIMIT} nm (kicad_pcb.arc_fits)")
+    lines = ["\t(segment" if t.mid is None else "\t(arc", f"\t\t(start {_xy_text(t.start)})"]
     if t.mid is not None:
-        lines.append(f"\t\t(mid {fmt_mm(t.mid[0] / 1e6)} {fmt_mm(t.mid[1] / 1e6)})")
-    lines += [f"\t\t(end {fmt_mm(t.end[0] / 1e6)} {fmt_mm(t.end[1] / 1e6)})",
-              f"\t\t(width {fmt_mm(t.width / 1e6)})"]
+        lines.append(f"\t\t(mid {_xy_text(t.mid)})")
+    lines += [f"\t\t(end {_xy_text(t.end)})", f"\t\t(width {fmt_mm(t.width / 1e6)})"]
     if t.locked:
         lines.append("\t\t(locked yes)")
     lines.append(f"\t\t(layer {quote(t.layer)})")
@@ -1484,7 +1563,10 @@ def via_text(v: Via, uid: str) -> str:
     via has not changed since it was read."""
     _check_extra(v)
     head = "\t(via" if v.via_type == "through" else f"\t(via {v.via_type}"
-    lines = [head, f"\t\t(at {fmt_mm(v.pos[0] / 1e6)} {fmt_mm(v.pos[1] / 1e6)})",
+    what = f"via {v.uuid or uid}"
+    _half(v.drill, what + " drill")
+    _within(v.pos, max(_half(v.size, what + " size"), (v.drill + 1) // 2), what)
+    lines = [head, f"\t\t(at {_xy_text(v.pos)})",
              f"\t\t(size {fmt_mm(v.size / 1e6)})", f"\t\t(drill {fmt_mm(v.drill / 1e6)})",
              f"\t\t(layers {quote(v.layers[0])} {quote(v.layers[1])})"]
     if v.locked:

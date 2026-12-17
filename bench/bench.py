@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import tomllib
 import uuid
@@ -51,11 +52,15 @@ from autorouter.rules import Rules                                 # noqa: E402
 from autorouter.geometry import Capsule, signed_dist_point_shape    # noqa: E402
 from autorouter.text_check import _Holder, plot_copper_text         # noqa: E402
 
-try:                                  # KiCad's Python only; its messages go to stderr, not a dialog
-    from tests.kicad_python import import_pcbnew
-    pcbnew = import_pcbnew()
+from tests import kicad_python                                    # noqa: E402
+
+try:                                  # KiCad's Python only; its messages and assertions go to stderr
+    pcbnew = kicad_python.import_pcbnew()
 except ImportError:
     pcbnew = None
+# pcbnew's work on one board, at most: past it the run ends with every
+# thread's stack (a dialog nothing else catches), as kicad-cli's runs do
+PCBNEW_SECONDS = kicad_cli.DEFAULT_TIMEOUT
 
 BOARDS = os.path.join(HERE, "boards")
 OUT = os.path.join(HERE, "out")
@@ -110,25 +115,59 @@ def _write_board(dst_pcb: str, text: str, src_pcb: str):
             shutil.copyfile(s, os.path.splitext(dst_pcb)[0] + ext)
 
 
-def _cache_key(pcb: str) -> str:
+# Values text can show that kicad-cli takes from outside the board's files:
+# the date, the time and the git commit of the board's folder (bench/out is
+# in a repository). docs/design.md, "Text variables".
+_OUTSIDE_VALUES = ("CURRENT_DATE", "CURRENT_TIME", "VCSHASH", "VCSSHORTHASH")
+
+
+def _cache_key(pcb: str) -> Optional[str]:
+    """The cache key of a board's DRC report and unconnected count: KiCad's
+    version, the board's, project's and rules' text, and the path as given
+    to kicad-cli and pcbnew (copper text can show the file's name and path:
+    ${FILENAME}, ${FILEPATH}, ${PROJECTNAME}; the same board under another
+    name is drawn otherwise). None, so that nothing is cached, if that text
+    names a value from outside the files (``_OUTSIDE_VALUES``): text showing
+    it would draw otherwise on another day, at another time or commit."""
     key_src = _read(pcb)
     for ext in (".kicad_pro", ".kicad_dru"):
         p = os.path.splitext(pcb)[0] + ext
         if os.path.exists(p):
             key_src += ext + _read(p)
-    return hashlib.sha1((kicad_cli.version() + key_src).encode("utf-8")).hexdigest()
+    if any(v in key_src for v in _OUTSIDE_VALUES):
+        return None
+    return hashlib.sha1("\0".join((kicad_cli.version(), pcb, key_src)).encode("utf-8")).hexdigest()
+
+
+def _write_cache(path: str, data) -> None:
+    """Write a cache entry whole or not at all: a later run trusts what it
+    finds, and a run can be ended at any moment (tests/hidden_desktop.py ends
+    one at its first window, with everything it started). Each write goes
+    through a temporary file of its own, named for its process and thread,
+    so two writers of one entry (two bench runs at once) never mix. A write
+    that fails takes its temporary file with it; one ended from outside
+    leaves it, under a name no reader opens."""
+    tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def cached_drc(pcb: str) -> dict:
     key = _cache_key(pcb)
-    os.makedirs(CACHE, exist_ok=True)
-    cp = os.path.join(CACHE, key + ".json")
-    if os.path.exists(cp):
+    cp = None if key is None else os.path.join(CACHE, key + ".json")
+    if cp is not None and os.path.exists(cp):
         with open(cp, encoding="utf-8") as f:
             return json.load(f)
     rep = kicad_cli.drc(pcb, os.path.splitext(pcb)[0] + ".drc.json", refill_zones=True)
-    with open(cp, "w", encoding="utf-8") as f:
-        json.dump(rep, f)
+    if cp is not None:
+        os.makedirs(CACHE, exist_ok=True)
+        _write_cache(cp, rep)
     return rep
 
 
@@ -144,8 +183,9 @@ def unconnected_count(pcb: str, listed: list) -> Optional[dict]:
     count is the length of that list wherever the list is shorter (every
     report of the bench boards, measured) and goes on past it
     (tests/test_bench.py)."""
-    cp = os.path.join(CACHE, _cache_key(pcb) + ".unconnected.json")
-    if os.path.exists(cp):
+    key = _cache_key(pcb)
+    cp = None if key is None else os.path.join(CACHE, key + ".unconnected.json")
+    if cp is not None and os.path.exists(cp):
         with open(cp, encoding="utf-8") as f:
             got = json.load(f)
         if "disagree" in got:              # older entries hold an unchecked count
@@ -154,9 +194,9 @@ def unconnected_count(pcb: str, listed: list) -> Optional[dict]:
         return None
     n, disagree = pcbnew_unconnected(pcb, listed)
     got = {"unconnected": n, "disagree": disagree}
-    os.makedirs(CACHE, exist_ok=True)
-    with open(cp, "w", encoding="utf-8") as f:
-        json.dump(got, f)
+    if cp is not None:
+        os.makedirs(CACHE, exist_ok=True)
+        _write_cache(cp, got)
     return got
 
 
@@ -166,7 +206,12 @@ def pcbnew_unconnected(pcb: str, listed: list = ()) -> tuple[int, int]:
     not take as unconnected: their two items (pads, tracks, vias, zones,
     copper graphics) must be of one net and not connected (pcbnew's
     GetConnectedItems; items that share a uuid pass if any two of them
-    do)."""
+    do). Raises if KiCad reports a problem (tests/kicad_python.py)."""
+    with kicad_python.watchdog(PCBNEW_SECONDS), kicad_python.no_problems(f"pcbnew's count on {pcb}"):
+        return _pcbnew_unconnected(pcb, listed)
+
+
+def _pcbnew_unconnected(pcb: str, listed) -> tuple[int, int]:
     b = pcbnew.LoadBoard(pcb)
     b.BuildConnectivity()
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
@@ -573,9 +618,15 @@ def own_shapes(path: str, texts: list) -> dict:
     how many share their uuid with another text ("shared": those are held
     to their uuid's obstacles together). None without pcbnew. A point a
     convex part of the obstacle holds is in it (_Holder, quick); the others
-    are measured against the whole obstacle."""
+    are measured against the whole obstacle. Raises if KiCad reports a problem
+    (tests/kicad_python.py)."""
     if pcbnew is None:
         return None
+    with kicad_python.watchdog(PCBNEW_SECONDS), kicad_python.no_problems(f"pcbnew's text shapes on {path}"):
+        return _own_shapes(path, texts)
+
+
+def _own_shapes(path: str, texts: list) -> dict:
     ours: dict = {}
     for g in texts:
         ours.setdefault(g.uuid, []).append(g)

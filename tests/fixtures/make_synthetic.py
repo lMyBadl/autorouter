@@ -588,4 +588,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from tests.kicad_python import no_problems
+    with no_problems("building the fixture"):      # what pcbnew built after one is not trusted
+        code = main()
+    sys.exit(code)

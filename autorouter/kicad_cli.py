@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from typing import Optional
 
 _DEFAULT_PATHS = [
@@ -74,10 +75,23 @@ def upgrade(pcb_path: str, timeout: Optional[float] = DEFAULT_TIMEOUT) -> None:
 
 def drc(pcb_path: str, out_json: str, refill_zones: bool = True, save_board: bool = False,
         severity_all: bool = True, timeout: Optional[float] = DEFAULT_TIMEOUT) -> dict:
-    """Run DRC; return the parsed JSON report. It may hold only some of the
-    violations of a type, and only some unconnected items: see
-    ``capped_types``."""
-    args = [find_kicad_cli(), "pcb", "drc", "--format", "json", "--units", "mm", "-o", out_json]
+    """Run DRC; return the parsed JSON report, also left at ``out_json``. It
+    may hold only some of the violations of a type, and only some unconnected
+    items: see ``capped_types``.
+
+    The report returned is one this call had kicad-cli write: kicad-cli
+    writes it to a name of this process and thread, removed first, so a
+    report an earlier run left is never read, and the source it gives must
+    be this board's file name. Only then does it replace ``out_json``. A
+    run that exits as usual without writing a report raises KicadCliError,
+    as does a report whose source is another file name; ``out_json`` is then
+    left as it was. The file name is all a report says of its board, so the
+    check goes no further (the bench's stripped boards share one). (kicad-cli
+    10.0.9 gives the file name of the board it was given as the source, with
+    or without a folder, for names with spaces, dots and letters outside
+    ASCII; it writes ``-o`` as given, whatever the extension.)"""
+    tmp = f"{out_json}.{os.getpid()}-{threading.get_ident()}.tmp"
+    args = [find_kicad_cli(), "pcb", "drc", "--format", "json", "--units", "mm", "-o", tmp]
     if severity_all:
         args.append("--severity-all")
     if refill_zones:
@@ -85,9 +99,28 @@ def drc(pcb_path: str, out_json: str, refill_zones: bool = True, save_board: boo
     if save_board:
         args.append("--save-board")
     args.append(pcb_path)
-    _run(args, ok_codes=(0, 5), timeout=timeout)
-    with open(out_json, encoding="utf-8") as f:
-        return json.load(f)
+    name = os.path.basename(pcb_path)
+    try:
+        if os.path.exists(tmp):         # left by an earlier process with this id, ended from outside
+            os.remove(tmp)
+        cp = _run(args, ok_codes=(0, 5), timeout=timeout)
+        if not os.path.exists(tmp):
+            raise KicadCliError(f"kicad-cli pcb drc exited {cp.returncode} without writing a report "
+                                f"for {pcb_path}")
+        try:
+            with open(tmp, encoding="utf-8") as f:
+                rep = json.load(f)
+        except ValueError as e:
+            raise KicadCliError(f"kicad-cli pcb drc wrote a report for {pcb_path} that is not JSON: {e}") from e
+        source = rep.get("source") if isinstance(rep, dict) else None
+        if not isinstance(source, str) or os.path.normcase(source) != os.path.normcase(name):
+            raise KicadCliError(f"kicad-cli pcb drc wrote a report of {source!r}, not of {name!r}")
+        os.replace(tmp, out_json)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    return rep
 
 
 # KiCad 10.0.8's DRC reports at most this many violations of one type in a

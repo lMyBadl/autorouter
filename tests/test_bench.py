@@ -672,6 +672,155 @@ class NetTests(unittest.TestCase):
         self.assertEqual(bench.item_nets(idx, {"uuid": "nope"}), set())
 
 
+class DrcReportTests(unittest.TestCase):
+    """kicad_cli.drc returns only a report the call had kicad-cli write
+    (review 15): kicad-cli is replaced by a stand-in that writes, or not,
+    the report it is asked for."""
+
+    def drc(self, d, write, code=0):
+        """kicad_cli.drc on d/b.kicad_pcb, report d/b.json; ``write(path)``
+        plays kicad-cli writing its report to ``path``, then it exits with
+        ``code`` (3: a failure)."""
+        import subprocess
+
+        def run(args, ok_codes=(0,), timeout=None):
+            write(args[args.index("-o") + 1])
+            if code not in ok_codes:
+                raise kicad_cli.KicadCliError(f"failed ({code})")
+            return subprocess.CompletedProcess(args, code, "", "")
+        with mock.patch.object(kicad_cli, "_run", run), mock.patch.object(kicad_cli, "find_kicad_cli", lambda: "kicad-cli"):
+            return kicad_cli.drc(os.path.join(d, "b.kicad_pcb"), os.path.join(d, "b.json"))
+
+    @staticmethod
+    def writes(text):
+        def write(path):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        return write
+
+    def test_a_report_left_from_before_is_never_returned(self):
+        import json
+        stale = json.dumps({"source": "b.kicad_pcb", "violations": [{"type": "stale"}]})
+        fresh = {"source": "b.kicad_pcb", "violations": [], "unconnected_items": []}
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "b.json")
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(stale)
+            # the name this process and thread write to, left by an earlier process with this id
+            with open(f"{out}.{os.getpid()}-{__import__('threading').get_ident()}.tmp", "w", encoding="utf-8") as f:
+                f.write(stale)
+            for write, code, said in (
+                    (lambda path: None, 0, "without writing a report"),
+                    (lambda path: None, 5, "exited 5 without writing a report"),
+                    (self.writes(json.dumps({"source": "a.kicad_pcb"})), 0, "a report of 'a.kicad_pcb'"),
+                    (self.writes(json.dumps({"violations": []})), 5, "a report of None"),
+                    (self.writes(json.dumps([])), 0, "a report of None"),
+                    (self.writes('{"source": "b.kicad_pcb", "viola'), 0, "not JSON"),
+                    (self.writes(json.dumps(fresh)), 3, "failed (3)")):
+                with self.assertRaises(kicad_cli.KicadCliError) as e:
+                    self.drc(d, write, code)
+                self.assertIn(said, str(e.exception))
+                with open(out, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), stale, said)             # left as it was
+                self.assertEqual(os.listdir(d), ["b.json"], said)       # and nothing else
+            self.assertEqual(self.drc(d, self.writes(json.dumps(fresh)), 5), fresh)
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), fresh)
+            self.assertEqual(os.listdir(d), ["b.json"])
+
+    def test_an_interrupt_takes_the_report_being_written_with_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            def write(path):
+                self.writes('{"source": "b.kicad_pcb", "viola')(path)
+                raise KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                self.drc(d, write)
+            self.assertEqual(os.listdir(d), [])
+
+
+class CacheTests(unittest.TestCase):
+    def test_the_key_holds_what_drc_reads(self):
+        """A board's key changes with its text, its project's and rules',
+        KiCad's version and the path kicad-cli is given (copper text can
+        show the file's name); the same files at the same path give the
+        same key. Files that name the date, the time or the commit give
+        none."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(bench.kicad_cli, "version", lambda: "10.0.9"):
+            def board(name, pcb="(kicad_pcb)", **side):
+                p = os.path.join(d, name + ".kicad_pcb")
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(pcb)
+                for ext, text in side.items():
+                    with open(os.path.join(d, name + "." + ext), "w", encoding="utf-8") as f:
+                        f.write(text)
+                return p
+            a, b = board("original"), board("roundtrip")
+            self.assertEqual(bench._cache_key(a), bench._cache_key(a))
+            self.assertNotEqual(bench._cache_key(a), bench._cache_key(b))        # same text, another name
+            key = bench._cache_key(a)
+            for ext in ("kicad_pro", "kicad_dru"):
+                board("original", **{ext: "{}"})
+                self.assertNotEqual(bench._cache_key(a), key, ext)
+                os.remove(os.path.join(d, "original." + ext))
+            self.assertEqual(bench._cache_key(a), key)
+            with mock.patch.object(bench.kicad_cli, "version", lambda: "10.0.10"):
+                self.assertNotEqual(bench._cache_key(a), key)
+            board("original", '(kicad_pcb (gr_text "x"))')
+            self.assertNotEqual(bench._cache_key(a), key)
+            for value in bench._OUTSIDE_VALUES:
+                for where in ({"pcb": f'(kicad_pcb (gr_text "${{{value}}}"))'},
+                              {"kicad_pro": f'{{"text_variables": {{"V": "${{{value}}}"}}}}'},
+                              {"kicad_dru": f"# {value}"}):
+                    self.assertIsNone(bench._cache_key(board("dated", **where)), (value, where))
+                    for ext in ("kicad_pro", "kicad_dru"):
+                        if os.path.exists(os.path.join(d, "dated." + ext)):
+                            os.remove(os.path.join(d, "dated." + ext))
+
+    def test_a_board_with_no_key_is_never_cached(self):
+        """Its DRC runs every time, and its unconnected count is made every
+        time, with nothing written to the cache."""
+        calls = []
+
+        def drc(pcb, out_json, refill_zones=True):
+            calls.append(pcb)
+            return {"source": os.path.basename(pcb), "violations": [], "unconnected_items": []}
+        with tempfile.TemporaryDirectory() as d:
+            cache = os.path.join(d, "cache")
+            with mock.patch.object(bench, "CACHE", cache), mock.patch.object(bench, "_cache_key", lambda pcb: None), \
+                    mock.patch.object(bench.kicad_cli, "drc", drc), \
+                    mock.patch.object(bench, "pcbnew", object()), \
+                    mock.patch.object(bench, "pcbnew_unconnected", lambda pcb, listed: (calls.append("count") or 7, 0)):
+                for _ in range(2):
+                    self.assertEqual(bench.cached_drc("x.kicad_pcb")["source"], "x.kicad_pcb")
+                    self.assertEqual(bench.unconnected_count("x.kicad_pcb", []), {"unconnected": 7, "disagree": 0})
+            self.assertEqual(calls, ["x.kicad_pcb", "count"] * 2)
+            self.assertFalse(os.path.exists(cache))
+
+    def test_an_entry_is_written_whole_or_not_at_all(self):
+        """A run ended while it writes leaves no entry a later run would
+        trust: in the middle of the JSON there is none yet (a run ended
+        from outside then, as tests/hidden_desktop.py ends one, runs no
+        cleanup), and an interrupt there leaves nothing at all."""
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "entry.json")
+            seen = []
+
+            def cut(data, f):
+                f.write('{"unconnected": 13')
+                f.flush()
+                seen.append(os.path.exists(p))
+                raise KeyboardInterrupt
+            with mock.patch.object(bench.json, "dump", cut), self.assertRaises(KeyboardInterrupt):
+                bench._write_cache(p, {"unconnected": 1345, "disagree": 0})
+            self.assertEqual(seen, [False])                     # half written, under another name
+            self.assertEqual(os.listdir(d), [])                 # and that name taken away
+            bench._write_cache(p, {"unconnected": 1345, "disagree": 0})
+            with open(p, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"unconnected": 1345, "disagree": 0})
+            self.assertEqual(os.listdir(d), ["entry.json"])
+
+
 class TextBoardTests(unittest.TestCase):
     def test_text_added(self):
         """with_text adds, on the footprint with the most pads with a net, a
